@@ -373,6 +373,9 @@ def publish_step(settings, state, state_path, yemot):
         return True
     name = source["name"]
     path = f"ivr2:{ROOT}/{source['extension']}/"
+    started = time.monotonic()
+    with STATUS_LOCK:
+        STATUS.update(queued=waiting, active={"source": item["source"], "path": path, "started_at": int(time.time())})
     retry_note = f" | retry #{item['attempts']}" if is_retry else ""
     LOG.info("Processing [%s] -> %s | queue waiting: %s | %s%s", name, path, waiting, title, retry_note)
     outcome = None
@@ -396,10 +399,12 @@ def publish_step(settings, state, state_path, yemot):
                 file = Path(folder) / "news.wav"
                 if not generate_structured_audio(body[:30000], str(file), folder) or not file.is_file():
                     raise RuntimeError("Audio generation failed")
+                LOG.info("  Audio ready: [%s] (%.1fs since start)", name, time.monotonic() - started)
                 if DRY_RUN:
                     outcome = "dry-run"
                     LOG.info("  DRY_RUN: audio generated; upload skipped for [%s].", name)
                 else:
+                    LOG.info("  Uploading [%s] -> %s", name, path)
                     token = yemot.session_token()
                     if not yemot.upload(file, path, token, settings["max_files_per_folder"]):
                         raise RuntimeError("Yemot did not confirm upload")
@@ -433,6 +438,9 @@ def publish_step(settings, state, state_path, yemot):
             save_state(state_path, state)
         if is_retry and outcome:
             LOG.info("✅ Retry succeeded: [%s] | %s", name, title)
+    finally:
+        with STATUS_LOCK:
+            STATUS["active"] = None
     return True
 
 
@@ -441,12 +449,23 @@ def scanner_loop(settings, state, state_path):
     next_scan = time.monotonic()
     while True:
         scan_number += 1
+        started = time.monotonic()
+        with STATUS_LOCK:
+            STATUS.update(scan_number=scan_number, scanning=True, scan_started_at=int(time.time()))
         try:
             scan(settings, state, scan_number, state_path)
         except Exception:
             LOG.exception("Scanner error on scan #%s", scan_number)
-        next_scan = max(time.monotonic(), next_scan + settings["poll_seconds"])
-        time.sleep(max(0, next_scan - time.monotonic()))
+        finally:
+            with STATUS_LOCK:
+                STATUS.update(scanning=False, scan_finished_at=int(time.time()),
+                              scan_duration_seconds=round(time.monotonic() - started, 1))
+        next_scan += settings["poll_seconds"]
+        delay = next_scan - time.monotonic()
+        if delay <= 0:
+            next_scan = time.monotonic()
+            delay = 0
+        time.sleep(delay)
 
 
 def worker(settings, yemot):
