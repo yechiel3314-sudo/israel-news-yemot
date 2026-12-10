@@ -6,7 +6,7 @@
   "max_per_source_24h": 5,
   "max_story_age_minutes": 150,
   "max_pending_per_source": 3,
-  "startup_latest_per_source": 0,
+  "startup_latest_per_source": 1,
   "max_excerpt_chars": 480,
   "sources": [
     {
@@ -80,6 +80,10 @@
         {
           "kind": "html",
           "url": "https://www.c14.co.il/"
+        },
+        {
+          "kind": "rss",
+          "url": "https://www.now14.co.il/feed/"
         }
       ]
     },
