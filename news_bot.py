@@ -10,7 +10,6 @@ import logging
 import os
 from pathlib import Path
 import re
-import subprocess
 import tempfile
 from threading import Lock, Thread
 import time
@@ -99,6 +98,7 @@ def scan_source(source, settings, seen, initialized, now):
     selected = []
     reasons = Counter()
     age = settings["max_story_age_minutes"] * 60
+    max_from_source = min(2, settings["max_pending_per_source"])
     if not initialized and settings["startup_latest_per_source"] == 0:
         return source["id"], [], [item.url for item in stories], "", {"startup_baseline": len(stories)}
     ordered = sorted(stories, key=lambda item: item.published or now, reverse=True)
@@ -130,7 +130,7 @@ def scan_source(source, settings, seen, initialized, now):
             reasons["unknown-or-stale-date"] += 1
             continue
         selected.append(asdict(story))
-        if len(selected) >= settings["max_pending_per_source"]:
+        if len(selected) >= max_from_source:
             break
     if not initialized:
         checked.extend(item.url for item in stories)
@@ -143,23 +143,26 @@ def load_state(path):
         return {
             "seen": {},
             "initialized": [],
-            "pending": [],
+            "queue": [],
             "retry_queue": [],
             "sent": [],
             "in_flight": None,
             "processed_since_retry": 0,
             "queue_resets": 0,
+            "round_sent_sources": [],
         }
     with path.open(encoding="utf-8") as handle:
         data = json.load(handle)
     data.setdefault("seen", {})
     data.setdefault("initialized", [])
-    data.setdefault("pending", [])
+    if not isinstance(data.get("queue"), list):
+        data["queue"] = list(data.get("pending") or [])
     data.setdefault("retry_queue", [])
     data.setdefault("sent", [])
     data.setdefault("in_flight", None)
     data.setdefault("processed_since_retry", 0)
     data.setdefault("queue_resets", 0)
+    data.setdefault("round_sent_sources", [])
     return data
 
 
@@ -180,7 +183,22 @@ def save_state(path, state):
         temporary.unlink(missing_ok=True)
 
 
-def log_scan_summary(scan_number, settings, state, added, resets, dropped, new_counts):
+def enforce_queue_limit_keep_first(queue, max_queue_size, state):
+    if len(queue) >= max_queue_size:
+        removed_count = max(0, len(queue) - 1)
+        first_kept = queue[0]
+        queue[:] = [first_kept]
+        state["queue_resets"] = int(state.get("queue_resets", 0)) + 1
+        LOG.warning(
+            "QUEUE LIMIT %s REACHED (#%s): dropped %s item(s), kept first item [%s] %s",
+            max_queue_size, state["queue_resets"], removed_count,
+            first_kept["source"], first_kept["title"],
+        )
+        return removed_count, 1
+    return 0, 0
+
+
+def log_scan_summary(scan_number, settings, state, added, dup_skipped, resets, dropped, new_counts):
     ok_count = sum(1 for info in STATUS["sources"].values() if info.get("ok"))
     total_sources = len(settings["sources"])
     waiting = len(state.get("queue", []))
@@ -188,12 +206,12 @@ def log_scan_summary(scan_number, settings, state, added, resets, dropped, new_c
     bootstrapped = len(state.get("initialized", []))
     if new_counts:
         details = ", ".join(f"{name}: +{count}" for name, count in new_counts.items())
-        LOG.info("New articles detected: %s", details)
+        LOG.info("New articles queued: %s", details)
     LOG.info(
-        "Scan #%04d complete: sources %s/%s OK | +%s detected | duplicates skipped | "
-        "discarded %s | resets %s | waiting %s/%s | retry pending %s | "
-        "bootstrap %s/%s. Next scan in %ss.",
-        scan_number, ok_count, total_sources, added, dropped, resets,
+        "Scan #%04d complete | sources=%s/%s OK | added=+%s | dup_skipped=%s | "
+        "dropped=%s | resets=%s | queue=%s/%s | retry_queue=%s | "
+        "bootstrap=%s/%s | next_scan=%ss",
+        scan_number, ok_count, total_sources, added, dup_skipped, dropped, resets,
         waiting, settings["max_queue_size"], retrying, bootstrapped, total_sources,
         settings["poll_seconds"],
     )
@@ -201,10 +219,12 @@ def log_scan_summary(scan_number, settings, state, added, resets, dropped, new_c
 
 def scan(settings, state, scan_number=0):
     now = time.time()
-    state["pending"] = [item for item in state["pending"]
-                        if now - item["published"] <= settings["max_story_age_minutes"] * 60]
+    age_seconds = settings["max_story_age_minutes"] * 60
+    queue = [item for item in state.setdefault("queue", [])
+             if now - item["published"] <= age_seconds]
+    state["queue"] = queue
     state["retry_queue"] = [item for item in state["retry_queue"]
-                            if now - item["published"] <= settings["max_story_age_minutes"] * 60]
+                            if now - item["published"] <= age_seconds]
     state["sent"] = [item for item in state["sent"] if now - item["sent_at"] < 2 * DAY]
     state["seen"] = {url: stamp for url, stamp in state["seen"].items() if now - stamp < 7 * DAY}
     candidates = []
@@ -220,36 +240,34 @@ def scan(settings, state, scan_number=0):
             with STATUS_LOCK:
                 STATUS["sources"][name] = {"ok": not error, "queued_candidates": len(items), "filtered": reasons}
             if error:
-                LOG.warning("[%s] %s", name, error)
+                LOG.warning("[%s] SCAN ERROR: %s", name, error)
                 continue
-            LOG.info("[%s] Eligible=%s filtered=%s", name, len(items), reasons)
+            LOG.info("[%s] eligible=%s | filtered=%s", name, len(items), reasons or {})
             if name not in state["initialized"]:
                 state["initialized"].append(name)
             state["seen"].update(dict.fromkeys(checked, now))
             candidates.extend(items)
 
     added = 0
+    dup_skipped = 0
     resets = 0
     dropped = 0
     new_counts = Counter()
-    queue = state.setdefault("queue", [])
     for item in sorted(candidates, key=lambda entry: entry["published"]):
         if any(similar(item, other) for other in state["sent"] + queue + state["retry_queue"]):
-            LOG.info("[%s] Similar story skipped: %s", item["source"], item["title"])
+            dup_skipped += 1
+            LOG.info("[%s] DUPLICATE SKIPPED: %s", item["source"], item["title"])
             continue
         queue.append(item)
         added += 1
         new_counts[item["source"]] += 1
-        LOG.info("Queued [%s]: %s", item["source"], item["title"])
-        if len(queue) >= settings["max_queue_size"]:
-            cleared = len(queue)
-            queue.clear()
+        LOG.info("QUEUE ADD #%s [%s] (pos=%s/%s): %s",
+                 added, item["source"], len(queue), settings["max_queue_size"], item["title"])
+        removed_now, did_reset = enforce_queue_limit_keep_first(queue, settings["max_queue_size"], state)
+        if did_reset:
             resets += 1
-            dropped += cleared
-            state["queue_resets"] = int(state.get("queue_resets", 0)) + 1
-            LOG.warning("QUEUE RESET #%s: waiting queue reached %s; cleared %s waiting article(s).",
-                        state["queue_resets"], settings["max_queue_size"], cleared)
-    log_scan_summary(scan_number, settings, state, added, resets, dropped, dict(new_counts))
+            dropped += removed_now
+    log_scan_summary(scan_number, settings, state, added, dup_skipped, resets, dropped, dict(new_counts))
 
 
 class Yemot:
@@ -277,6 +295,7 @@ class Yemot:
         if data.get("responseStatus") != "OK" or not data.get("token"):
             raise RuntimeError("Yemot login rejected")
         self.token = data["token"]
+        LOG.info("Yemot Login OK: session token refreshed.")
         return self.token
 
     def cleanup_folder(self, path, max_files):
@@ -304,9 +323,9 @@ class Yemot:
                     del_resp = requests.get(YEMOT_DEL_URL, params={"token": token, "path": f"{path}{fname}"}, timeout=(8, 30))
                     del_resp.raise_for_status()
                     deleted += 1
-                LOG.info("Yemot cleanup: removed %s old audio file(s) from %s.", deleted, path)
+                LOG.info("Yemot cleanup: removed %s old file(s) from %s.", deleted, path)
         except Exception as exc:
-            LOG.warning("Yemot folder cleanup failed for %s (%s); upload will continue", path, type(exc).__name__)
+            LOG.warning("Yemot cleanup skipped for %s (%s)", path, type(exc).__name__)
 
     def upload(self, file, path, token, max_files):
         self.cleanup_folder(path, max_files)
@@ -333,18 +352,22 @@ def limited_excerpt(text, maximum):
 
 def choose_next_item(settings, state, now):
     if state.get("tts_resume_at", 0) > now:
+        LOG.info("Publish paused: TTS cooldown active (%ss left)", int(state["tts_resume_at"] - now))
         return None, False
     if state.get("in_flight") is not None:
         return copy.deepcopy(state["in_flight"]), bool(state["in_flight"].get("is_retry", False))
 
     counted = [item for item in state["sent"] if now - item["sent_at"] < DAY_LIMIT]
     if len(counted) >= settings["max_uploads_24h"]:
+        LOG.info("Publish capped: reached max_uploads_24h=%s", settings["max_uploads_24h"])
         return None, False
     count_by_source = Counter(item["source"] for item in counted)
-    latest_by_source = {item["source"]: item["sent_at"] for item in sorted(counted, key=lambda x: x["sent_at"])}
 
+    all_source_ids = [s["id"] for s in settings.get("sources", [])]
+    round_sent = list(dict.fromkeys(state.setdefault("round_sent_sources", [])))
     queue = state.setdefault("queue", [])
     retry_queue = state.setdefault("retry_queue", [])
+
     due_retry_indices = [
         idx for idx, entry in enumerate(retry_queue)
         if float(entry.get("retry_after", 0) or 0) <= now
@@ -356,6 +379,15 @@ def choose_next_item(settings, state, now):
         idx for idx, entry in enumerate(queue)
         if count_by_source[entry["source"]] < settings["max_per_source_24h"]
     ]
+    unseen_in_round = [
+        idx for idx in eligible_queue_indices
+        if queue[idx]["source"] not in round_sent
+    ]
+    if not unseen_in_round and round_sent and eligible_queue_indices:
+        round_sent.clear()
+        state["round_sent_sources"] = []
+        unseen_in_round = list(eligible_queue_indices)
+
     processed_since_retry = int(state.get("processed_since_retry", 0))
     select_retry = due_retry_idx is not None and (not eligible_queue_indices or processed_since_retry >= settings["retry_fairness_after"])
 
@@ -364,12 +396,18 @@ def choose_next_item(settings, state, now):
         chosen.pop("retry_after", None)
         chosen["is_retry"] = True
         is_retry = True
+    elif unseen_in_round:
+        chosen = queue.pop(unseen_in_round[0])
+        chosen["is_retry"] = False
+        is_retry = False
+        if chosen["source"] not in round_sent:
+            round_sent.append(chosen["source"])
+        if all_source_ids and all(sid in round_sent for sid in all_source_ids):
+            state["round_sent_sources"] = []
+        else:
+            state["round_sent_sources"] = round_sent
     elif eligible_queue_indices:
-        best_idx = min(
-            eligible_queue_indices,
-            key=lambda idx: (latest_by_source.get(queue[idx]["source"], 0), queue[idx].get("published", 0), idx),
-        )
-        chosen = queue.pop(best_idx)
+        chosen = queue.pop(eligible_queue_indices[0])
         chosen["is_retry"] = False
         is_retry = False
     elif due_retry_idx is not None:
@@ -393,9 +431,11 @@ def publish_step(settings, state, state_path, yemot):
 
     source = next(s for s in settings["sources"] if s["id"] == item["source"])
     path = f"ivr2:{ROOT}/{source['extension']}/" if ROOT else f"ivr2:[news-root]/{source['extension']}/"
-    attempt_note = f" | retry #{int(item.get('attempts', 0))}" if is_retry else ""
-    LOG.info("Processing [%s] -> %s | queue waiting: %s | %s%s",
-             source["name"], path, len(state.get("queue", [])), item["title"][:100], attempt_note)
+    attempt_note = f" | retry #{int(item.get('attempts', 0)) + 1}" if is_retry else " | first-try"
+    round_count = len(state.get("round_sent_sources", []))
+    LOG.info("START UPLOAD [%s] -> %s | title=%s | round=%s/%s | queue_left=%s | retry_left=%s%s",
+             source["name"], path, item["title"], round_count, len(settings["sources"]),
+             len(state.get("queue", [])), len(state.get("retry_queue", [])), attempt_note)
 
     with tempfile.TemporaryDirectory(prefix="israel-news-") as folder:
         file = Path(folder) / "news.wav"
@@ -406,6 +446,8 @@ def publish_step(settings, state, state_path, yemot):
             narration = f"{source['name']}. {title}.\n{excerpt}"
             if not generate_structured_audio(narration, str(file), folder):
                 raise RuntimeError("No audio produced")
+            LOG.info("AUDIO READY [%s] | file_bytes=%s | chars=%s",
+                     source["name"], file.stat().st_size, len(narration))
         except Exception as exc:
             attempts = int(item.get("attempts", 0)) + 1
             delay = min(600, 30 * (2 ** min(attempts - 1, 5)))
@@ -413,15 +455,15 @@ def publish_step(settings, state, state_path, yemot):
                 pause = min(1800, 300 * (2 ** min(attempts - 1, 3)))
                 state["tts_resume_at"] = time.time() + pause
                 delay = max(delay, pause)
-                LOG.warning("TTS rate-limited (429); pausing speech for %ss across all sources.", pause)
+                LOG.warning("TTS HTTP 429: pausing narration for %ss across all sources.", pause)
             item["attempts"] = attempts
             item["retry_after"] = time.time() + delay
             item["is_retry"] = False
             state.setdefault("retry_queue", []).append(item)
             state["in_flight"] = None
             save_state(state_path, state)
-            LOG.warning("[%s] Processing failed (attempt %s), retry in %ss | %s (%s)",
-                        source["name"], attempts, delay, item["title"][:100], type(exc).__name__)
+            LOG.warning("AUDIO/PREP FAILED [%s] (attempt=%s, retry_in=%ss) | title=%s | err=%s",
+                        source["name"], attempts, delay, item["title"], type(exc).__name__)
             return
 
         publication = dict(item, sent_at=time.time(), outcome="attempted")
@@ -433,25 +475,28 @@ def publish_step(settings, state, state_path, yemot):
 
         if DRY_RUN:
             publication["outcome"] = "dry-run"
-            LOG.info("DRY RUN: generated %s bytes for %s | title=%s", file.stat().st_size, path, item["title"])
+            LOG.info("DRY-RUN OK [%s] -> %s | bytes=%s | title=%s",
+                     source["name"], path, file.stat().st_size, item["title"])
             return
         try:
             confirmed = yemot.upload(file, path, token, settings["max_files_per_folder"])
         except (requests.RequestException, OSError, ValueError) as exc:
             response = getattr(exc, "response", None)
             publication["outcome"] = "unconfirmed"
-            LOG.warning("[%s] Upload unconfirmed for %s (%s) | title=%s", source["name"], path,
-                        response.status_code if response is not None else type(exc).__name__, item["title"])
+            LOG.warning("UPLOAD UNCONFIRMED [%s] -> %s (%s) | title=%s",
+                        source["name"], path, response.status_code if response is not None else type(exc).__name__,
+                        item["title"])
             return
-        sent_24h_now = sum(1 for s in state["sent"] if s.get("outcome") == "confirmed" and time.time() - s["sent_at"] < DAY)
+        now_after = time.time()
+        sent_24h_now = sum(1 for s in state["sent"] if s.get("outcome") == "confirmed" and now_after - s["sent_at"] < DAY)
+        src_24h_now = sum(1 for s in state["sent"] if s.get("outcome") == "confirmed" and s["source"] == item["source"] and now_after - s["sent_at"] < DAY)
         publication["outcome"] = "confirmed" if confirmed else "rejected"
         if confirmed:
-            if is_retry:
-                LOG.info("Retry succeeded: [%s] | %s", source["name"], item["title"])
-            LOG.info("Upload OK: [%s] -> %s | title=%s | remaining_queue=%s | sent_24h=%s",
-                     source["name"], path, item["title"], len(state.get("queue", [])), sent_24h_now)
+            LOG.info("UPLOAD OK [%s] -> %s | title=%s | queue_left=%s | src_24h=%s/%s | total_24h=%s/%s",
+                     source["name"], path, item["title"], len(state.get("queue", [])),
+                     src_24h_now, settings["max_per_source_24h"], sent_24h_now, settings["max_uploads_24h"])
         else:
-            LOG.warning("Yemot rejected upload for %s | title=%s", path, item["title"])
+            LOG.warning("UPLOAD REJECTED BY YEMOT [%s] -> %s | title=%s", source["name"], path, item["title"])
 
 
 def worker(settings, yemot):
@@ -466,6 +511,10 @@ def worker(settings, yemot):
         return
     with STATUS_LOCK:
         STATUS["mode"] = "dry-run" if DRY_RUN else "running"
+    LOG.info("Worker started | mode=%s | root=%s | poll=%ss | age=%sm | queue_limit=%s | max_per_source=%s",
+             STATUS["mode"], ROOT or "[news-root]", settings["poll_seconds"],
+             settings["max_story_age_minutes"], settings["max_queue_size"],
+             min(2, settings["max_pending_per_source"]))
     scan_number = 0
     while True:
         scan_number += 1
@@ -474,11 +523,12 @@ def worker(settings, yemot):
             save_state(state_path, state)
             publish_step(settings, state, state_path, yemot)
             save_state(state_path, state)
+            now_stat = time.time()
             with STATUS_LOCK:
                 STATUS["queued"] = len(state.get("queue", []))
                 STATUS["retry_pending"] = len(state.get("retry_queue", []))
                 STATUS["sent_last_24h"] = sum(
-                    item["outcome"] == "confirmed" and time.time() - item["sent_at"] < DAY for item in state["sent"]
+                    item["outcome"] == "confirmed" and now_stat - item["sent_at"] < DAY for item in state["sent"]
                 )
         except Exception:
             LOG.exception("News cycle failed; next scan will retry")
