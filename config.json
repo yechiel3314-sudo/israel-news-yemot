@@ -29,10 +29,6 @@
         {
           "kind": "html",
           "url": "https://www.kan.org.il/"
-        },
-        {
-          "kind": "html",
-          "url": "https://www.kan.org.il/umbraco/surface/WhatsHappeningSurface/GetNews"
         }
       ]
     },
@@ -100,6 +96,10 @@
         {
           "kind": "html",
           "url": "https://www.c14.co.il/"
+        },
+        {
+          "kind": "html",
+          "url": "https://www.now14.co.il/"
         }
       ]
     },
