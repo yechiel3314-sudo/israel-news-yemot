@@ -4,7 +4,6 @@ from datetime import datetime, timezone
 import calendar
 import json
 import re
-import time
 import unicodedata
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
@@ -19,8 +18,9 @@ except ImportError:
     cffi_requests = None
 
 ISRAEL = ZoneInfo("Asia/Jerusalem")
-TIMEOUT = (8, 15)
+TIMEOUT = (5, 10)
 ARTICLE_SCAN_LIMIT = 6
+SITEMAP_SCAN_LIMIT = 8
 IMPERSONATE_PROFILES = ("chrome", "chrome124", "safari15_5")
 DEFAULT_HEADERS = {
     "Accept-Language": "he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -57,7 +57,7 @@ BODY_SELECTORS = {
     "kan11": ".article-content, .article-body, [class*='article-body' i], [class*='ArticleBody' i]",
     "n12": "[class*='ArticleBodyWrapper_root'], [class*='article-body' i], .article-body, .articleContent",
     "news13": "[class*='Articlestyles__TextContainer'], [class*='ArticleBody' i], .article-body",
-    "c14": "[data-testid='article-content'], .article-content, .entry-content, .post-content, [class*='article-content' i]",
+    "c14": "[class*='ArticleContent_articleContent'], [data-testid='article-content'], .article-content, .entry-content, .post-content, [class*='article-content' i]",
     "ynet": ".article-body, .article-body-component, [class*='articleBody' i], .text_editor",
 }
 
@@ -147,9 +147,6 @@ def fetch(source, url, accept="text/html,application/xhtml+xml,application/xml;q
                 if 300 <= response.status_code < 400 and response.headers.get("Location"):
                     current_url = urljoin(current_url, response.headers["Location"])
                     continue
-                if response.status_code == 403 and attempt_idx < len(profiles) - 1:
-                    time.sleep(1.2 * (attempt_idx + 1))
-                    raise requests.HTTPError(f"HTTP {response.status_code}", response=response)
                 if response.status_code >= 400:
                     raise requests.HTTPError(f"HTTP {response.status_code}", response=response)
                 return response
@@ -207,6 +204,23 @@ def rss_stories(source, response):
                     calendar.timegm(published) if published else None, labels, full)
 
 
+def sitemap_stories(source, response):
+    raw_text = response.content.decode("utf-8", errors="ignore")
+    locs = re.findall(r"<loc>(https?://[^<]+)</loc>", raw_text)
+    seen = set()
+    count = 0
+    for loc in locs:
+        url = canonical_url(source, response.url, clean(loc))
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        slug = url.rstrip("/").split("/")[-1].replace("-", " ")
+        yield Story(source["id"], url, slug or url, "")
+        count += 1
+        if count >= SITEMAP_SCAN_LIMIT:
+            break
+
+
 def html_stories(source, response):
     doc = BeautifulSoup(response.content, "html.parser")
     for anchor in doc.select("a[href]"):
@@ -238,15 +252,21 @@ def read_listing(source):
     combined = {}
     for listing in source["listings"]:
         try:
-            is_rss = listing["kind"] == "rss"
-            response = fetch(source, listing["url"], "application/rss+xml, */*" if is_rss else "text/html, */*")
-            iterator = rss_stories(source, response) if is_rss else html_stories(source, response)
+            kind = listing["kind"]
+            accept = "application/rss+xml, application/xml, text/xml, */*" if kind in ("rss", "sitemap") else "text/html, */*"
+            response = fetch(source, listing["url"], accept)
+            if kind == "rss":
+                iterator = rss_stories(source, response)
+            elif kind == "sitemap":
+                iterator = sitemap_stories(source, response)
+            else:
+                iterator = html_stories(source, response)
             for item in iterator:
                 old = combined.get(item.url)
                 if old is None or (not old.body and item.body) or (not old.summary and item.summary):
                     combined[item.url] = item
             if combined:
-                return list(combined.values())[:45], "", f"{listing['kind']} {response.url}"
+                return list(combined.values())[:45], "", f"{kind} {response.url}"
             errors.append(f"{urlsplit(listing['url']).hostname}{urlsplit(listing['url']).path}: no matching links")
         except Exception as exc:
             resp = getattr(exc, "response", None)
@@ -269,7 +289,7 @@ def _body_text(markup, title, summary):
         return ""
     doc = BeautifulSoup(markup, "html.parser")
     for node in doc.select(
-        "script, style, figure, figcaption, nav, aside, header, footer, h1, h2, h3, "
+        "script, style, figure, figcaption, blockquote, nav, aside, header, footer, h1, h2, h3, "
         ".read-more, .related-articles, .post-footer, .link-more, .sharedaddy, .jp-relatedposts"
     ):
         node.decompose()
@@ -325,7 +345,7 @@ def _extract_html_body(doc, source, area, headline, summary):
     if area is not None:
         fallback_paragraphs = []
         for p in area.select("p"):
-            if p.find_parent(["header", "footer", "nav", "aside", "figure"]):
+            if p.find_parent(["header", "footer", "nav", "aside", "figure", "blockquote"]):
                 continue
             txt = plain_text(p)
             if len(txt) >= 35 and not STANDALONE_DISCLOSURE.search(txt):
