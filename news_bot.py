@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+import copy
 from dataclasses import asdict
 from difflib import SequenceMatcher
 import json
@@ -27,10 +28,12 @@ HERE = Path(__file__).resolve().parent
 DAY = 86400
 DAY_LIMIT = 24 * 3600
 STATUS_LOCK = Lock()
-STATUS = {"mode": "starting", "queued": 0, "sources": {}, "sent_last_24h": 0}
+STATUS = {"mode": "starting", "queued": 0, "retry_pending": 0, "sources": {}, "sent_last_24h": 0}
 ROOT = ""
 DRY_RUN = os.getenv("DRY_RUN", "").strip() == "1"
 YEMOT_API = "https://www.call2all.co.il/ym/api"
+YEMOT_LIST_URL = f"{YEMOT_API}/GetFilesList"
+YEMOT_DEL_URL = f"{YEMOT_API}/DeleteFile"
 app = Flask(__name__)
 
 TITLE_NOISE = {"של", "את", "עם", "על", "כל", "כך", "הוא", "היא", "חדשות", "גם", "עוד",
@@ -40,9 +43,12 @@ TITLE_NOISE = {"של", "את", "עם", "על", "כל", "כך", "הוא", "היא
 def config():
     with (HERE / "config.json").open(encoding="utf-8") as handle:
         settings = json.load(handle)
-    numbers = ("poll_seconds", "min_minutes_between_uploads", "max_uploads_24h",
+    settings.setdefault("max_queue_size", 10)
+    settings.setdefault("max_files_per_folder", 800)
+    settings.setdefault("retry_fairness_after", 3)
+    numbers = ("poll_seconds", "max_queue_size", "max_uploads_24h",
                "max_per_source_24h", "max_story_age_minutes", "max_pending_per_source",
-               "max_excerpt_chars")
+               "max_excerpt_chars", "max_files_per_folder", "retry_fairness_after")
     for key in numbers:
         if not isinstance(settings[key], int) or settings[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
@@ -134,9 +140,27 @@ def scan_source(source, settings, seen, initialized, now):
 
 def load_state(path):
     if not path.exists():
-        return {"seen": {}, "initialized": [], "pending": [], "sent": [], "last_attempt": 0}
+        return {
+            "seen": {},
+            "initialized": [],
+            "pending": [],
+            "retry_queue": [],
+            "sent": [],
+            "in_flight": None,
+            "processed_since_retry": 0,
+            "queue_resets": 0,
+        }
     with path.open(encoding="utf-8") as handle:
-        return json.load(handle)
+        data = json.load(handle)
+    data.setdefault("seen", {})
+    data.setdefault("initialized", [])
+    data.setdefault("pending", [])
+    data.setdefault("retry_queue", [])
+    data.setdefault("sent", [])
+    data.setdefault("in_flight", None)
+    data.setdefault("processed_since_retry", 0)
+    data.setdefault("queue_resets", 0)
+    return data
 
 
 def save_state(path, state):
@@ -156,10 +180,31 @@ def save_state(path, state):
         temporary.unlink(missing_ok=True)
 
 
-def scan(settings, state):
+def log_scan_summary(scan_number, settings, state, added, resets, dropped, new_counts):
+    ok_count = sum(1 for info in STATUS["sources"].values() if info.get("ok"))
+    total_sources = len(settings["sources"])
+    waiting = len(state.get("queue", []))
+    retrying = len(state.get("retry_queue", []))
+    bootstrapped = len(state.get("initialized", []))
+    if new_counts:
+        details = ", ".join(f"{name}: +{count}" for name, count in new_counts.items())
+        LOG.info("New articles detected: %s", details)
+    LOG.info(
+        "Scan #%04d complete: sources %s/%s OK | +%s detected | duplicates skipped | "
+        "discarded %s | resets %s | waiting %s/%s | retry pending %s | "
+        "bootstrap %s/%s. Next scan in %ss.",
+        scan_number, ok_count, total_sources, added, dropped, resets,
+        waiting, settings["max_queue_size"], retrying, bootstrapped, total_sources,
+        settings["poll_seconds"],
+    )
+
+
+def scan(settings, state, scan_number=0):
     now = time.time()
     state["pending"] = [item for item in state["pending"]
                         if now - item["published"] <= settings["max_story_age_minutes"] * 60]
+    state["retry_queue"] = [item for item in state["retry_queue"]
+                            if now - item["published"] <= settings["max_story_age_minutes"] * 60]
     state["sent"] = [item for item in state["sent"] if now - item["sent_at"] < 2 * DAY]
     state["seen"] = {url: stamp for url, stamp in state["seen"].items() if now - stamp < 7 * DAY}
     candidates = []
@@ -183,17 +228,28 @@ def scan(settings, state):
             state["seen"].update(dict.fromkeys(checked, now))
             candidates.extend(items)
 
-    for item in sorted(candidates, key=lambda entry: entry["published"], reverse=True):
-        if any(similar(item, other) for other in state["sent"] + state["pending"]):
-            LOG.info("[%s] Similar story skipped", item["source"])
+    added = 0
+    resets = 0
+    dropped = 0
+    new_counts = Counter()
+    queue = state.setdefault("queue", [])
+    for item in sorted(candidates, key=lambda entry: entry["published"]):
+        if any(similar(item, other) for other in state["sent"] + queue + state["retry_queue"]):
+            LOG.info("[%s] Similar story skipped: %s", item["source"], item["title"])
             continue
-        state["pending"].append(item)
-    pending = []
-    for source in settings["sources"]:
-        items = sorted((x for x in state["pending"] if x["source"] == source["id"]),
-                       key=lambda x: x["published"], reverse=True)
-        pending.extend(items[:settings["max_pending_per_source"]])
-    state["pending"] = pending
+        queue.append(item)
+        added += 1
+        new_counts[item["source"]] += 1
+        LOG.info("Queued [%s]: %s", item["source"], item["title"])
+        if len(queue) >= settings["max_queue_size"]:
+            cleared = len(queue)
+            queue.clear()
+            resets += 1
+            dropped += cleared
+            state["queue_resets"] = int(state.get("queue_resets", 0)) + 1
+            LOG.warning("QUEUE RESET #%s: waiting queue reached %s; cleared %s waiting article(s).",
+                        state["queue_resets"], settings["max_queue_size"], cleared)
+    log_scan_summary(scan_number, settings, state, added, resets, dropped, dict(new_counts))
 
 
 class Yemot:
@@ -208,8 +264,8 @@ class Yemot:
     def configured(self):
         return self.static_token or bool(self.phone and self.password)
 
-    def session_token(self):
-        if self.token:
+    def session_token(self, force_refresh=False):
+        if self.token and not force_refresh:
             return self.token
         if time.monotonic() < self.login_after:
             raise RuntimeError("Yemot login cooldown")
@@ -223,11 +279,41 @@ class Yemot:
         self.token = data["token"]
         return self.token
 
-    def upload(self, file, path, token):
+    def cleanup_folder(self, path, max_files):
+        if DRY_RUN or not self.configured:
+            return
+        try:
+            token = self.session_token()
+            resp = requests.get(YEMOT_LIST_URL, params={"token": token, "path": path}, timeout=(8, 30))
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("responseStatus") != "OK":
+                return
+            files = data.get("files", []) or data.get("list", []) or data.get("items", [])
+            if isinstance(files, dict) and "file" in files:
+                files = files["file"]
+            audio_files = [
+                f["name"] for f in files
+                if isinstance(f, dict) and str(f.get("name", "")).lower().endswith((".wav", ".mp3"))
+            ]
+            audio_files.sort(reverse=True)
+            if len(audio_files) >= max_files:
+                to_delete = len(audio_files) - max_files + 1
+                deleted = 0
+                for fname in audio_files[:to_delete]:
+                    del_resp = requests.get(YEMOT_DEL_URL, params={"token": token, "path": f"{path}{fname}"}, timeout=(8, 30))
+                    del_resp.raise_for_status()
+                    deleted += 1
+                LOG.info("Yemot cleanup: removed %s old audio file(s) from %s.", deleted, path)
+        except Exception as exc:
+            LOG.warning("Yemot folder cleanup failed for %s (%s); upload will continue", path, type(exc).__name__)
+
+    def upload(self, file, path, token, max_files):
+        self.cleanup_folder(path, max_files)
         with file.open("rb") as audio:
             response = requests.post(f"{YEMOT_API}/UploadFile",
                                      params={"token": token, "path": path, "autoNumbering": "true", "convertAudio": "1"},
-                                     files={"file": ("news.wav", audio, "audio/wav")}, timeout=(10, 60))
+                                     files={"file": ("news.wav", audio, "audio/wav")}, timeout=(15, 240))
         response.raise_for_status()
         confirmed = response.json().get("responseStatus") == "OK"
         if not confirmed and not self.static_token:
@@ -245,22 +331,72 @@ def limited_excerpt(text, maximum):
     return head.rsplit(" ", 1)[0].rstrip(",;:-") + "."
 
 
-def publish_one(settings, state, state_path, yemot):
-    now = time.time()
-    if now - state["last_attempt"] < settings["min_minutes_between_uploads"] * 60:
-        return
+def choose_next_item(settings, state, now):
+    if state.get("tts_resume_at", 0) > now:
+        return None, False
+    if state.get("in_flight") is not None:
+        return copy.deepcopy(state["in_flight"]), bool(state["in_flight"].get("is_retry", False))
+
     counted = [item for item in state["sent"] if now - item["sent_at"] < DAY_LIMIT]
     if len(counted) >= settings["max_uploads_24h"]:
-        return
+        return None, False
     count_by_source = Counter(item["source"] for item in counted)
-    eligible = [item for item in state["pending"] if count_by_source[item["source"]] < settings["max_per_source_24h"]
-                and item.get("retry_after", 0) <= now]
-    if not eligible:
-        return
     latest_by_source = {item["source"]: item["sent_at"] for item in sorted(counted, key=lambda x: x["sent_at"])}
-    item = min(eligible, key=lambda entry: (latest_by_source.get(entry["source"], 0), -entry["published"]))
+
+    queue = state.setdefault("queue", [])
+    retry_queue = state.setdefault("retry_queue", [])
+    due_retry_indices = [
+        idx for idx, entry in enumerate(retry_queue)
+        if float(entry.get("retry_after", 0) or 0) <= now
+        and count_by_source[entry["source"]] < settings["max_per_source_24h"]
+    ]
+    due_retry_idx = min(due_retry_indices, key=lambda idx: float(retry_queue[idx].get("retry_after", 0) or 0)) if due_retry_indices else None
+
+    eligible_queue_indices = [
+        idx for idx, entry in enumerate(queue)
+        if count_by_source[entry["source"]] < settings["max_per_source_24h"]
+    ]
+    processed_since_retry = int(state.get("processed_since_retry", 0))
+    select_retry = due_retry_idx is not None and (not eligible_queue_indices or processed_since_retry >= settings["retry_fairness_after"])
+
+    if select_retry:
+        chosen = retry_queue.pop(due_retry_idx)
+        chosen.pop("retry_after", None)
+        chosen["is_retry"] = True
+        is_retry = True
+    elif eligible_queue_indices:
+        best_idx = min(
+            eligible_queue_indices,
+            key=lambda idx: (latest_by_source.get(queue[idx]["source"], 0), queue[idx].get("published", 0), idx),
+        )
+        chosen = queue.pop(best_idx)
+        chosen["is_retry"] = False
+        is_retry = False
+    elif due_retry_idx is not None:
+        chosen = retry_queue.pop(due_retry_idx)
+        chosen.pop("retry_after", None)
+        chosen["is_retry"] = True
+        is_retry = True
+    else:
+        return None, False
+
+    state["in_flight"] = chosen
+    return copy.deepcopy(chosen), is_retry
+
+
+def publish_step(settings, state, state_path, yemot):
+    now = time.time()
+    item, is_retry = choose_next_item(settings, state, now)
+    if item is None:
+        return
+    save_state(state_path, state)
+
     source = next(s for s in settings["sources"] if s["id"] == item["source"])
     path = f"ivr2:{ROOT}/{source['extension']}/" if ROOT else f"ivr2:[news-root]/{source['extension']}/"
+    attempt_note = f" | retry #{int(item.get('attempts', 0))}" if is_retry else ""
+    LOG.info("Processing [%s] -> %s | queue waiting: %s | %s%s",
+             source["name"], path, len(state.get("queue", [])), item["title"][:100], attempt_note)
+
     with tempfile.TemporaryDirectory(prefix="israel-news-") as folder:
         file = Path(folder) / "news.wav"
         try:
@@ -270,37 +406,52 @@ def publish_one(settings, state, state_path, yemot):
             narration = f"{source['name']}. {title}.\n{excerpt}"
             if not generate_structured_audio(narration, str(file), folder):
                 raise RuntimeError("No audio produced")
-        except (OSError, ValueError, RuntimeError, requests.RequestException, gTTSError, subprocess.SubprocessError) as exc:
-            item["attempts"] = item.get("attempts", 0) + 1
-            item["retry_after"] = now + 300
-            if item["attempts"] >= 2:
-                state["pending"].remove(item)
-            LOG.warning("[%s] Audio or login failed (%s), attempts=%s", item["source"], type(exc).__name__, item["attempts"])
+        except Exception as exc:
+            attempts = int(item.get("attempts", 0)) + 1
+            delay = min(600, 30 * (2 ** min(attempts - 1, 5)))
+            if isinstance(exc, gTTSError) and "429" in str(exc):
+                pause = min(1800, 300 * (2 ** min(attempts - 1, 3)))
+                state["tts_resume_at"] = time.time() + pause
+                delay = max(delay, pause)
+                LOG.warning("TTS rate-limited (429); pausing speech for %ss across all sources.", pause)
+            item["attempts"] = attempts
+            item["retry_after"] = time.time() + delay
+            item["is_retry"] = False
+            state.setdefault("retry_queue", []).append(item)
+            state["in_flight"] = None
+            save_state(state_path, state)
+            LOG.warning("[%s] Processing failed (attempt %s), retry in %ss | %s (%s)",
+                        source["name"], attempts, delay, item["title"][:100], type(exc).__name__)
             return
 
-        # Record an attempted delivery before POST. An ambiguous response must not create duplicates.
-        state["pending"].remove(item)
-        state["last_attempt"] = time.time()
-        publication = dict(item, sent_at=state["last_attempt"], outcome="attempted")
+        publication = dict(item, sent_at=time.time(), outcome="attempted")
         state["sent"].append(publication)
+        state["in_flight"] = None
+        state["processed_since_retry"] = 0 if is_retry else int(state.get("processed_since_retry", 0)) + 1
+        state.pop("tts_resume_at", None)
         save_state(state_path, state)
+
         if DRY_RUN:
             publication["outcome"] = "dry-run"
-            LOG.info("DRY RUN: generated %s for %s", file.stat().st_size, path)
+            LOG.info("DRY RUN: generated %s bytes for %s | title=%s", file.stat().st_size, path, item["title"])
             return
         try:
-            confirmed = yemot.upload(file, path, token)
+            confirmed = yemot.upload(file, path, token, settings["max_files_per_folder"])
         except (requests.RequestException, OSError, ValueError) as exc:
             response = getattr(exc, "response", None)
             publication["outcome"] = "unconfirmed"
-            LOG.warning("[%s] Upload unconfirmed for %s (%s)", item["source"], path,
-                        response.status_code if response is not None else type(exc).__name__)
+            LOG.warning("[%s] Upload unconfirmed for %s (%s) | title=%s", source["name"], path,
+                        response.status_code if response is not None else type(exc).__name__, item["title"])
             return
+        sent_24h_now = sum(1 for s in state["sent"] if s.get("outcome") == "confirmed" and time.time() - s["sent_at"] < DAY)
         publication["outcome"] = "confirmed" if confirmed else "rejected"
         if confirmed:
-            LOG.info("Upload OK: [%s] -> %s", source["name"], path)
+            if is_retry:
+                LOG.info("Retry succeeded: [%s] | %s", source["name"], item["title"])
+            LOG.info("Upload OK: [%s] -> %s | title=%s | remaining_queue=%s | sent_24h=%s",
+                     source["name"], path, item["title"], len(state.get("queue", [])), sent_24h_now)
         else:
-            LOG.warning("Yemot rejected upload for %s", path)
+            LOG.warning("Yemot rejected upload for %s | title=%s", path, item["title"])
 
 
 def worker(settings, yemot):
@@ -315,14 +466,17 @@ def worker(settings, yemot):
         return
     with STATUS_LOCK:
         STATUS["mode"] = "dry-run" if DRY_RUN else "running"
+    scan_number = 0
     while True:
+        scan_number += 1
         try:
-            scan(settings, state)
+            scan(settings, state, scan_number=scan_number)
             save_state(state_path, state)
-            publish_one(settings, state, state_path, yemot)
+            publish_step(settings, state, state_path, yemot)
             save_state(state_path, state)
             with STATUS_LOCK:
-                STATUS["queued"] = len(state["pending"])
+                STATUS["queued"] = len(state.get("queue", []))
+                STATUS["retry_pending"] = len(state.get("retry_queue", []))
                 STATUS["sent_last_24h"] = sum(
                     item["outcome"] == "confirmed" and time.time() - item["sent_at"] < DAY for item in state["sent"]
                 )
@@ -338,46 +492,12 @@ def health():
         return jsonify(STATUS)
 
 
-def check(settings):
-    now = time.time()
-    ok = True
-    with ThreadPoolExecutor(max_workers=len(settings["sources"])) as pool:
-        tasks = [(src, pool.submit(read_listing, src)) for src in settings["sources"]]
-        for src, task in tasks:
-            stories, error = task.result()
-            if not stories:
-                LOG.warning("[%s] %s", src["id"], error)
-                ok = False
-                continue
-            LOG.info("[%s] %s listings", src["id"], len(stories))
-            checked = 0
-            for story in stories:
-                if reason_to_skip(story.title, story.summary, story.labels, story.url):
-                    continue
-                checked += 1
-                usable, reason = inspect_article(src, story)
-                if usable and usable.published is not None:
-                    LOG.info("[%s] Publisher excerpt verified (%s chars), %s", src["id"], len(usable.summary),
-                             "recent" if is_fresh(usable, now, settings["max_story_age_minutes"] * 60) else "older")
-                    break
-                if checked >= 4:
-                    LOG.warning("[%s] No usable article in checked samples (%s)", src["id"], reason)
-                    ok = False
-                    break
-            else:
-                LOG.warning("[%s] No usable article in sample", src["id"])
-                ok = False
-    return 0 if ok else 1
-
-
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true", help="Check public sources without sending to Yemot")
     args = parser.parse_args()
     settings = config()
-    if args.check:
-        raise SystemExit(check(settings))
     ROOT = os.getenv("YEMOT_NEWS_ROOT", "").strip().strip("/") or str(settings.get("yemot_root", "")).strip().strip("/")
     yemot = Yemot()
     if DRY_RUN or (re.fullmatch(r"[0-9]+(?:/[0-9]+)*", ROOT) and yemot.configured):
