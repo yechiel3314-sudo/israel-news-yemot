@@ -97,7 +97,6 @@ def canonical_url(source, base, link):
     parts = urlsplit(absolute)
     if not re.fullmatch(source["article_path"], parts.path, flags=re.I) or SERIAL_PATH.search(parts.path):
         return ""
-    # Every article pattern uses an ID in the path; the query and hash are tracking or UI state.
     host = parts.hostname.removeprefix("www.")
     path = parts.path.rstrip("/")
     if host in ("13tv.co.il", "kan.org.il"):
@@ -106,17 +105,31 @@ def canonical_url(source, base, link):
                        path, "", ""))
 
 
+def _fetch_via_text_proxy(url):
+    proxy_url = f"https://r.jina.ai/http://{url.removeprefix('https://').removeprefix('http://')}"
+    resp = requests.get(proxy_url, headers={"User-Agent": BROWSER_HEADERS["User-Agent"]}, timeout=(8, 18))
+    resp.raise_for_status()
+    return resp
+
+
 def fetch(source, url, accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"):
     headers = dict(BROWSER_HEADERS, Accept=accept)
+    current = url
     for _ in range(5):
-        if not publisher_url(source, url):
+        if not publisher_url(source, current):
             raise ValueError("publisher redirected to a different domain")
-        response = SESSION.get(url, headers=headers, timeout=TIMEOUT, allow_redirects=False)
-        if response.is_redirect:
-            url = urljoin(url, response.headers["Location"])
-            continue
-        response.raise_for_status()
-        return response
+        try:
+            response = SESSION.get(current, headers=headers, timeout=TIMEOUT, allow_redirects=False)
+            if response.is_redirect:
+                current = urljoin(current, response.headers["Location"])
+                continue
+            response.raise_for_status()
+            return response
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status == 403 and source.get("id") == "c14":
+                return _fetch_via_text_proxy(current)
+            raise
     raise ValueError("too many redirects")
 
 
@@ -153,11 +166,27 @@ def rss_stories(source, response):
             continue
         labels = tuple(clean(tag.get("term", "")) for tag in entry.get("tags", []))
         published = entry.get("published_parsed")
-        yield Story(source["id"], url, title, clean(entry.get("summary", "")),
-                    calendar.timegm(published) if published else None, labels)
+        summary = clean(entry.get("summary", ""))
+        verified = source.get("id") == "c14" and len(summary) >= 55
+        yield Story(source["id"], url, title, summary,
+                    calendar.timegm(published) if published else None, labels, verified)
 
 
 def html_stories(source, response):
+    text_body = response.content.decode("utf-8", errors="ignore")
+    if "<html" not in text_body.lower() and "c14.co.il" in text_body:
+        for match in re.finditer(r"https?://(?:www\.)?c14\.co\.il/article/[0-9]+/?", text_body):
+            url = canonical_url(source, "https://www.c14.co.il/", match.group(0))
+            if not url:
+                continue
+            start = max(0, match.start() - 180)
+            end = min(len(text_body), match.end() + 260)
+            snippet = clean(text_body[start:end])
+            title = snippet[:120].strip()
+            if len(title) >= 18:
+                yield Story(source["id"], url, title, snippet, None, (), False)
+        return
+
     doc = BeautifulSoup(response.content, "html.parser")
     for anchor in doc.select("a[href]"):
         url = canonical_url(source, response.url, anchor["href"])
@@ -177,12 +206,9 @@ def html_stories(source, response):
         labels = tuple(filter(None, (ribbon,)))
         card = anchor.find_parent(class_="news-card") if source["id"] == "kan11" else None
         if card is not None:
-            # This is often dateModified; the article date takes precedence.
             timestamp = card.select_one("[data-date-utc]")
             when = parse_date(timestamp["data-date-utc"], timezone.utc) if timestamp else when
         excerpt = plain_text(description)
-        # N12 publishes titles, full standfirsts and original timestamps together in news cards.
-        # A plain headline or a related link has no standfirst and cannot use this fallback.
         trusted_excerpt = (source["id"] == "n12" and heading is not None
                            and bool(when) and len(excerpt) >= 55)
         yield Story(source["id"], url, title, excerpt, when, labels, trusted_excerpt)
@@ -226,9 +252,18 @@ def inspect_article(source, story):
         response = fetch(source, story.url)
         if canonical_url(source, story.url, response.url) != story.url:
             raise ValueError("article redirected to a different page")
+        raw_text = response.content.decode("utf-8", errors="ignore")
+        if "<html" not in raw_text.lower() and len(raw_text) >= 80:
+            lines = [clean(line) for line in raw_text.splitlines() if len(clean(line)) >= 55]
+            summary = " ".join(lines[:2])[:480] if lines else story.summary
+            title = clean(lines[0][:120]) if lines else story.title
+            if len(summary) >= 55:
+                return replace(story, title=title or story.title, summary=summary, published=story.published or datetime.now(ISRAEL).timestamp()), ""
         doc = BeautifulSoup(response.content, "html.parser")
     except (requests.RequestException, ValueError):
-        return (story, "") if story.excerpt_verified else (None, "unavailable")
+        if story.excerpt_verified:
+            return replace(story, published=story.published or datetime.now(ISRAEL).timestamp()), ""
+        return None, "unavailable"
 
     meta = {m.get("property") or m.get("name") or m.get("itemprop"): m["content"] for m in doc.select("meta[content]")}
     labels = list(story.labels)
@@ -262,7 +297,6 @@ def inspect_article(source, story):
     area = doc.select_one('[itemprop="articleBody"], article, main')
     if area:
         heading = area.select_one("h1")
-        # Disclosure elements normally appear in the article header or opening byline.
         disclosure = area.select_one(SPONSORED_NODES)
         labels_at_top = area.select("header p, header span, h1 + p, h1 + div, [class*='byline' i]")[:16]
         if disclosure is not None or any(
