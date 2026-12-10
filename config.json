@@ -29,6 +29,10 @@
         {
           "kind": "html",
           "url": "https://www.kan.org.il/"
+        },
+        {
+          "kind": "html",
+          "url": "https://www.kan.org.il/umbraco/surface/WhatsHappeningSurface/GetNews"
         }
       ]
     },
