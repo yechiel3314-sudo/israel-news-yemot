@@ -190,7 +190,7 @@ def enforce_queue_limit_keep_first(queue, max_queue_size, state):
         queue[:] = [first_kept]
         state["queue_resets"] = int(state.get("queue_resets", 0)) + 1
         LOG.warning(
-            "QUEUE LIMIT %s REACHED (#%s): dropped %s item(s), kept first item [%s] %s",
+            "❌ QUEUE LIMIT %s REACHED (#%s): dropped %s item(s), kept first item [%s] %s",
             max_queue_size, state["queue_resets"], removed_count,
             first_kept["source"], first_kept["title"],
         )
@@ -206,7 +206,7 @@ def log_scan_summary(scan_number, settings, state, added, dup_skipped, resets, d
     bootstrapped = len(state.get("initialized", []))
     if new_counts:
         details = ", ".join(f"{name}: +{count}" for name, count in new_counts.items())
-        LOG.info("New articles queued: %s", details)
+        LOG.info("✅ New articles queued: %s", details)
     LOG.info(
         "Scan #%04d complete | sources=%s/%s OK | added=+%s | dup_skipped=%s | "
         "dropped=%s | resets=%s | queue=%s/%s | retry_queue=%s | "
@@ -235,14 +235,14 @@ def scan(settings, state, scan_number=0):
             try:
                 name, items, checked, error, reasons = job.result()
             except (requests.RequestException, TypeError, ValueError) as exc:
-                LOG.warning("Source scan failed (%s)", type(exc).__name__)
+                LOG.warning("❌ Source scan failed (%s)", type(exc).__name__)
                 continue
             with STATUS_LOCK:
                 STATUS["sources"][name] = {"ok": not error, "queued_candidates": len(items), "filtered": reasons}
             if error:
-                LOG.warning("[%s] SCAN ERROR: %s", name, error)
+                LOG.warning("❌ [%s] SCAN ERROR: %s", name, error)
                 continue
-            LOG.info("[%s] eligible=%s | filtered=%s", name, len(items), reasons or {})
+            LOG.info("✅ [%s] eligible=%s | filtered=%s", name, len(items), reasons or {})
             if name not in state["initialized"]:
                 state["initialized"].append(name)
             state["seen"].update(dict.fromkeys(checked, now))
@@ -295,15 +295,18 @@ class Yemot:
         if data.get("responseStatus") != "OK" or not data.get("token"):
             raise RuntimeError("Yemot login rejected")
         self.token = data["token"]
-        LOG.info("Yemot Login OK: session token refreshed.")
+        LOG.info("✅ Yemot Login OK: session token refreshed.")
         return self.token
 
     def cleanup_folder(self, path, max_files):
         if DRY_RUN or not self.configured:
             return
+        clean_path = path.removeprefix("ivr2:").strip("/")
+        if not clean_path:
+            return
         try:
             token = self.session_token()
-            resp = requests.get(YEMOT_LIST_URL, params={"token": token, "path": path}, timeout=(8, 30))
+            resp = requests.get(YEMOT_LIST_URL, params={"token": token, "path": clean_path}, timeout=(8, 30))
             resp.raise_for_status()
             data = resp.json()
             if data.get("responseStatus") != "OK":
@@ -320,12 +323,12 @@ class Yemot:
                 to_delete = len(audio_files) - max_files + 1
                 deleted = 0
                 for fname in audio_files[:to_delete]:
-                    del_resp = requests.get(YEMOT_DEL_URL, params={"token": token, "path": f"{path}{fname}"}, timeout=(8, 30))
+                    del_resp = requests.get(YEMOT_DEL_URL, params={"token": token, "path": f"{clean_path}/{fname}"}, timeout=(8, 30))
                     del_resp.raise_for_status()
                     deleted += 1
-                LOG.info("Yemot cleanup: removed %s old file(s) from %s.", deleted, path)
+                LOG.info("✅ Yemot cleanup: removed %s old file(s) from %s.", deleted, clean_path)
         except Exception as exc:
-            LOG.warning("Yemot cleanup skipped for %s (%s)", path, type(exc).__name__)
+            LOG.warning("❌ Yemot cleanup skipped for %s (%s)", clean_path, type(exc).__name__)
 
     def upload(self, file, path, token, max_files):
         self.cleanup_folder(path, max_files)
@@ -446,7 +449,7 @@ def publish_step(settings, state, state_path, yemot):
             narration = f"{source['name']}. {title}.\n{excerpt}"
             if not generate_structured_audio(narration, str(file), folder):
                 raise RuntimeError("No audio produced")
-            LOG.info("AUDIO READY [%s] | file_bytes=%s | chars=%s",
+            LOG.info("✅ AUDIO READY [%s] | file_bytes=%s | chars=%s",
                      source["name"], file.stat().st_size, len(narration))
         except Exception as exc:
             attempts = int(item.get("attempts", 0)) + 1
@@ -455,14 +458,14 @@ def publish_step(settings, state, state_path, yemot):
                 pause = min(1800, 300 * (2 ** min(attempts - 1, 3)))
                 state["tts_resume_at"] = time.time() + pause
                 delay = max(delay, pause)
-                LOG.warning("TTS HTTP 429: pausing narration for %ss across all sources.", pause)
+                LOG.warning("❌ TTS HTTP 429: pausing narration for %ss across all sources.", pause)
             item["attempts"] = attempts
             item["retry_after"] = time.time() + delay
             item["is_retry"] = False
             state.setdefault("retry_queue", []).append(item)
             state["in_flight"] = None
             save_state(state_path, state)
-            LOG.warning("AUDIO/PREP FAILED [%s] (attempt=%s, retry_in=%ss) | title=%s | err=%s",
+            LOG.warning("❌ AUDIO/PREP FAILED [%s] (attempt=%s, retry_in=%ss) | title=%s | err=%s",
                         source["name"], attempts, delay, item["title"], type(exc).__name__)
             return
 
@@ -475,7 +478,7 @@ def publish_step(settings, state, state_path, yemot):
 
         if DRY_RUN:
             publication["outcome"] = "dry-run"
-            LOG.info("DRY-RUN OK [%s] -> %s | bytes=%s | title=%s",
+            LOG.info("✅ DRY-RUN OK [%s] -> %s | bytes=%s | title=%s",
                      source["name"], path, file.stat().st_size, item["title"])
             return
         try:
@@ -483,7 +486,7 @@ def publish_step(settings, state, state_path, yemot):
         except (requests.RequestException, OSError, ValueError) as exc:
             response = getattr(exc, "response", None)
             publication["outcome"] = "unconfirmed"
-            LOG.warning("UPLOAD UNCONFIRMED [%s] -> %s (%s) | title=%s",
+            LOG.warning("❌ UPLOAD UNCONFIRMED [%s] -> %s (%s) | title=%s",
                         source["name"], path, response.status_code if response is not None else type(exc).__name__,
                         item["title"])
             return
@@ -492,11 +495,11 @@ def publish_step(settings, state, state_path, yemot):
         src_24h_now = sum(1 for s in state["sent"] if s.get("outcome") == "confirmed" and s["source"] == item["source"] and now_after - s["sent_at"] < DAY)
         publication["outcome"] = "confirmed" if confirmed else "rejected"
         if confirmed:
-            LOG.info("UPLOAD OK [%s] -> %s | title=%s | queue_left=%s | src_24h=%s/%s | total_24h=%s/%s",
+            LOG.info("✅ UPLOAD OK [%s] -> %s | title=%s | queue_left=%s | src_24h=%s/%s | total_24h=%s/%s",
                      source["name"], path, item["title"], len(state.get("queue", [])),
                      src_24h_now, settings["max_per_source_24h"], sent_24h_now, settings["max_uploads_24h"])
         else:
-            LOG.warning("UPLOAD REJECTED BY YEMOT [%s] -> %s | title=%s", source["name"], path, item["title"])
+            LOG.warning("❌ UPLOAD REJECTED BY YEMOT [%s] -> %s | title=%s", source["name"], path, item["title"])
 
 
 def worker(settings, yemot):
@@ -505,13 +508,13 @@ def worker(settings, yemot):
     try:
         state = load_state(state_path)
     except (OSError, ValueError):
-        LOG.error("Unable to read state; worker paused to preserve publication history")
+        LOG.error("❌ Unable to read state; worker paused to preserve publication history")
         with STATUS_LOCK:
             STATUS["mode"] = "state-error"
         return
     with STATUS_LOCK:
         STATUS["mode"] = "dry-run" if DRY_RUN else "running"
-    LOG.info("Worker started | mode=%s | root=%s | poll=%ss | age=%sm | queue_limit=%s | max_per_source=%s",
+    LOG.info("✅ Worker started | mode=%s | root=%s | poll=%ss | age=%sm | queue_limit=%s | max_per_source=%s",
              STATUS["mode"], ROOT or "[news-root]", settings["poll_seconds"],
              settings["max_story_age_minutes"], settings["max_queue_size"],
              min(2, settings["max_pending_per_source"]))
@@ -531,7 +534,7 @@ def worker(settings, yemot):
                     item["outcome"] == "confirmed" and now_stat - item["sent_at"] < DAY for item in state["sent"]
                 )
         except Exception:
-            LOG.exception("News cycle failed; next scan will retry")
+            LOG.exception("❌ News cycle failed; next scan will retry")
         time.sleep(settings["poll_seconds"])
 
 
@@ -554,5 +557,5 @@ if __name__ == "__main__":
         Thread(target=worker, args=(settings, yemot), daemon=True, name="news-worker").start()
     else:
         STATUS["mode"] = "awaiting-config"
-        LOG.warning("Set YEMOT_NEWS_ROOT and Yemot credentials, or set DRY_RUN=1 for a preview")
+        LOG.warning("❌ Set YEMOT_NEWS_ROOT and Yemot credentials, or set DRY_RUN=1 for a preview")
     serve(app, host="0.0.0.0", port=int(os.getenv("PORT", "10000")), threads=4)
