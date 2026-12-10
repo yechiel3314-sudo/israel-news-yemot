@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import calendar
 import json
 import re
+import threading
 import unicodedata
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
@@ -18,7 +19,7 @@ except ImportError:
     cffi_requests = None
 
 ISRAEL = ZoneInfo("Asia/Jerusalem")
-TIMEOUT = (5, 10)
+TIMEOUT = (4, 8)
 ARTICLE_SCAN_LIMIT = 6
 SITEMAP_SCAN_LIMIT = 8
 IMPERSONATE_PROFILES = ("chrome", "chrome124", "safari15_5")
@@ -60,6 +61,9 @@ BODY_SELECTORS = {
     "c14": "[class*='ArticleContent_articleContent'], [data-testid='article-content'], .article-content, .entry-content, .post-content, [class*='article-content' i]",
     "ynet": ".article-body, .article-body-component, [class*='articleBody' i], .text_editor",
 }
+
+_KAN11_LOCK = threading.Lock()
+_KAN11_RUNNING = False
 
 
 @dataclass(frozen=True)
@@ -437,3 +441,30 @@ def inspect_article(source, story):
     published = parse_date(article_schema.get("datePublished") or meta.get("article:published_time")
                            or meta.get("datePublished")) or story.published
     return replace(story, title=headline, summary=summary, published=published, body=body), ""
+
+
+def _kan11_worker(source, on_story_ready):
+    global _KAN11_RUNNING
+    try:
+        stories, _, _ = read_listing(source)
+        for story in stories[:ARTICLE_SCAN_LIMIT]:
+            inspected, why = inspect_article(source, story)
+            if not why and inspected and inspected.body:
+                on_story_ready(inspected)
+    except Exception:
+        pass
+    finally:
+        with _KAN11_LOCK:
+            _KAN11_RUNNING = False
+
+
+def schedule_kan11_background(source, on_story_ready):
+    """Run kan11 discovery and inspection in a daemon thread; call on_story_ready only on success."""
+    global _KAN11_RUNNING
+    with _KAN11_LOCK:
+        if _KAN11_RUNNING:
+            return False
+        _KAN11_RUNNING = True
+    t = threading.Thread(target=_kan11_worker, args=(source, on_story_ready), daemon=True)
+    t.start()
+    return True
