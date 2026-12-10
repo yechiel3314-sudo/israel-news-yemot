@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import calendar
 import json
 import re
+import time
 import unicodedata
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
@@ -20,6 +21,7 @@ except ImportError:
 ISRAEL = ZoneInfo("Asia/Jerusalem")
 TIMEOUT = (8, 15)
 ARTICLE_SCAN_LIMIT = 6
+IMPERSONATE_PROFILES = ("chrome", "chrome124", "safari15_5")
 DEFAULT_HEADERS = {
     "Accept-Language": "he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7",
 }
@@ -107,14 +109,14 @@ def canonical_url(source, base, link):
                        path, "", ""))
 
 
-def _http_get(url, headers):
+def _http_get(url, headers, impersonate="chrome"):
     if cffi_requests is not None:
         return cffi_requests.get(
             url,
             headers=headers,
             timeout=TIMEOUT,
             allow_redirects=False,
-            impersonate="chrome",
+            impersonate=impersonate,
         )
     fallback_headers = {
         "User-Agent": (
@@ -128,22 +130,36 @@ def _http_get(url, headers):
 
 
 def fetch(source, url, accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"):
-    for _ in range(5):
-        if not publisher_url(source, url):
-            raise ValueError("publisher redirected to a different domain")
-        headers = {
-            **DEFAULT_HEADERS,
-            "Accept": accept,
-            "Referer": f"https://{source['hosts'][0]}/",
-        }
-        response = _http_get(url, headers)
-        if 300 <= response.status_code < 400 and response.headers.get("Location"):
-            url = urljoin(url, response.headers["Location"])
-            continue
-        if response.status_code >= 400:
-            raise requests.HTTPError(f"HTTP {response.status_code}", response=response)
-        return response
-    raise ValueError("too many redirects")
+    last_exc = None
+    profiles = IMPERSONATE_PROFILES if source["id"] in ("kan11", "c14") else ("chrome",)
+    for attempt_idx, profile in enumerate(profiles):
+        current_url = url
+        try:
+            for _ in range(5):
+                if not publisher_url(source, current_url):
+                    raise ValueError("publisher redirected to a different domain")
+                headers = {
+                    **DEFAULT_HEADERS,
+                    "Accept": accept,
+                    "Referer": f"https://{source['hosts'][0]}/",
+                }
+                response = _http_get(current_url, headers, impersonate=profile)
+                if 300 <= response.status_code < 400 and response.headers.get("Location"):
+                    current_url = urljoin(current_url, response.headers["Location"])
+                    continue
+                if response.status_code == 403 and attempt_idx < len(profiles) - 1:
+                    time.sleep(1.2 * (attempt_idx + 1))
+                    raise requests.HTTPError(f"HTTP {response.status_code}", response=response)
+                if response.status_code >= 400:
+                    raise requests.HTTPError(f"HTTP {response.status_code}", response=response)
+                return response
+            raise ValueError("too many redirects")
+        except Exception as exc:
+            last_exc = exc
+            if getattr(getattr(exc, "response", None), "status_code", None) == 403 and attempt_idx < len(profiles) - 1:
+                continue
+            raise
+    raise last_exc
 
 
 def parse_date(value, tz=ISRAEL):
@@ -339,7 +355,9 @@ def inspect_article(source, story):
         except Exception:
             continue
     else:
-        return (story, "") if story.body else (None, "unavailable")
+        if story.body and len(clean(story.body)) >= 120:
+            return story, ""
+        return None, "unavailable"
     doc = BeautifulSoup(response.content, "html.parser")
 
     meta = {m.get("property") or m.get("name") or m.get("itemprop"): m["content"] for m in doc.select("meta[content]")}
