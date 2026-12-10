@@ -90,16 +90,12 @@
           "url": "https://www.c14.co.il/feed/"
         },
         {
+          "kind": "sitemap",
+          "url": "https://www.c14.co.il/news-sitemap.xml"
+        },
+        {
           "kind": "rss",
           "url": "https://www.now14.co.il/feed/"
-        },
-        {
-          "kind": "html",
-          "url": "https://www.c14.co.il/"
-        },
-        {
-          "kind": "html",
-          "url": "https://www.now14.co.il/"
         }
       ]
     },
