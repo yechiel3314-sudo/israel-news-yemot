@@ -87,8 +87,8 @@ def canonical_url(source, base, link):
     path = parts.path.rstrip("/")
     if host in ("13tv.co.il", "kan.org.il"):
         path += "/"
-    domain = "news.walla.co.il" if host == "walla.co.il" else ("www." + host if host in ("c14.co.il", "ynet.co.il", "mako.co.il", "kan.org.il") else host)
-    return urlunsplit(("https", domain, path, "", ""))
+    return urlunsplit(("https", "www." + host if host in ("c14.co.il", "ynet.co.il", "mako.co.il", "kan.org.il") else host,
+                       path, "", ""))
 
 
 def fetch(source, url, accept="text/html, */*"):
@@ -237,7 +237,7 @@ def inspect_article(source, story):
     section = article_schema.get("articleSection", [])
     labels.extend(clean(str(value)) for value in (section if isinstance(section, list) else [section]))
     headline = clean(article_schema.get("headline") or meta.get("og:title")) or story.title
-    headline = re.sub(r"\s*(?:\||-)\s*(?:חדשות 13|N12|ynet|כאן חדשות|C14|וואלה(?:\s+חדשות)?)$", "", headline, flags=re.I)
+    headline = re.sub(r"\s*\|\s*(?:חדשות 13|N12|ynet|כאן חדשות|C14)$", "", headline, flags=re.I)
     summary = clean(article_schema.get("description") or meta.get("description") or meta.get("og:description")) or story.summary
     why = reason_to_skip(headline, summary, tuple(labels), story.url)
     if why:
