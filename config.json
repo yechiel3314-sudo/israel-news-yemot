@@ -84,21 +84,21 @@
       ]
     },
     {
-      "id": "walla",
-      "name": "וואלה",
+      "id": "ynet",
+      "name": "ווינט",
       "extension": 5,
       "hosts": [
-        "walla.co.il"
+        "ynet.co.il"
       ],
-      "article_path": "^/item/[0-9]+/?$",
+      "article_path": "^/news/article/[a-z0-9]+/?$",
       "listings": [
         {
           "kind": "rss",
-          "url": "https://rss.walla.co.il/feed/1"
+          "url": "https://www.ynet.co.il/Integration/StoryRss2.xml"
         },
         {
           "kind": "html",
-          "url": "https://news.walla.co.il/"
+          "url": "https://www.ynet.co.il/news"
         }
       ]
     }
