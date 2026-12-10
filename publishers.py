@@ -12,9 +12,17 @@ from bs4 import BeautifulSoup
 import feedparser
 import requests
 
+try:
+    from curl_cffi import requests as cffi_requests
+except ImportError:
+    cffi_requests = None
+
 ISRAEL = ZoneInfo("Asia/Jerusalem")
-TIMEOUT = (6, 12)
+TIMEOUT = (8, 15)
 ARTICLE_SCAN_LIMIT = 6
+DEFAULT_HEADERS = {
+    "Accept-Language": "he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7",
+}
 SPONSORED = re.compile(
     r"(?<!\w)(?:תוכן\s+(?:ממומן|שיווקי|פרסומי)|כתבה\s+(?:ממומנת|שיווקית|פרסומית)|"
     r"(?:בשיתוף|בחסות|במימון)(?=\s)|ממומ(?:ן|נת|נים|נות)|פרסומת|פרסומי(?:ת)?|שיווקי(?:ת)?|מודעה|"
@@ -44,11 +52,11 @@ SPONSORED_NODES = (
 )
 STANDALONE_DISCLOSURE = re.compile(r"^(?:תוכן ממומן|כתבה ממומנת|תוכן שיווקי|פרסומת|מודעה)(?:$|\s*[:|–-])")
 BODY_SELECTORS = {
-    "kan11": ".article-content",
-    "n12": "[class*='ArticleBodyWrapper_root'], .article-body, .articleContent",
-    "news13": "[class*='Articlestyles__TextContainer']",
-    "c14": "[data-testid='article-content'], .article-content",
-    "ynet": ".article-body, .article-body-component",
+    "kan11": ".article-content, .article-body, [class*='article-body' i], [class*='ArticleBody' i]",
+    "n12": "[class*='ArticleBodyWrapper_root'], [class*='article-body' i], .article-body, .articleContent",
+    "news13": "[class*='Articlestyles__TextContainer'], [class*='ArticleBody' i], .article-body",
+    "c14": "[data-testid='article-content'], .article-content, .entry-content, .post-content, [class*='article-content' i]",
+    "ynet": ".article-body, .article-body-component, [class*='articleBody' i], .text_editor",
 }
 
 
@@ -89,7 +97,6 @@ def canonical_url(source, base, link):
     parts = urlsplit(absolute)
     if not re.fullmatch(source["article_path"], parts.path, flags=re.I) or SERIAL_PATH.search(parts.path):
         return ""
-    # Every article pattern uses an ID in the path; the query and hash are tracking or UI state.
     host = parts.hostname.removeprefix("www.")
     if host == "mobile.mako.co.il":
         host = "mako.co.il"
@@ -100,15 +107,41 @@ def canonical_url(source, base, link):
                        path, "", ""))
 
 
-def fetch(source, url, accept="text/html, */*"):
+def _http_get(url, headers):
+    if cffi_requests is not None:
+        return cffi_requests.get(
+            url,
+            headers=headers,
+            timeout=TIMEOUT,
+            allow_redirects=False,
+            impersonate="chrome",
+        )
+    fallback_headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        **headers,
+    }
+    return requests.get(url, headers=fallback_headers, timeout=TIMEOUT, allow_redirects=False)
+
+
+def fetch(source, url, accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"):
     for _ in range(5):
         if not publisher_url(source, url):
             raise ValueError("publisher redirected to a different domain")
-        response = requests.get(url, headers={"Accept": accept}, timeout=TIMEOUT, allow_redirects=False)
-        if response.is_redirect:
+        headers = {
+            **DEFAULT_HEADERS,
+            "Accept": accept,
+            "Referer": f"https://{source['hosts'][0]}/",
+        }
+        response = _http_get(url, headers)
+        if 300 <= response.status_code < 400 and response.headers.get("Location"):
             url = urljoin(url, response.headers["Location"])
             continue
-        response.raise_for_status()
+        if response.status_code >= 400:
+            raise requests.HTTPError(f"HTTP {response.status_code}", response=response)
         return response
     raise ValueError("too many redirects")
 
@@ -147,8 +180,13 @@ def rss_stories(source, response):
         labels = tuple(clean(tag.get("term", "")) for tag in entry.get("tags", []))
         published = entry.get("published_parsed")
         summary = clean(entry.get("summary", ""))
-        full = next((_body_text(content.get("value", ""), title, summary)
-                     for content in entry.get("content", []) if content.get("value")), "")
+        full = ""
+        for content in entry.get("content", []):
+            candidate = _body_text(content.get("value", ""), title, summary)
+            if len(candidate) > len(full):
+                full = candidate
+        if not full and entry.get("description"):
+            full = _body_text(entry.get("description", ""), title, summary)
         yield Story(source["id"], url, title, summary,
                     calendar.timegm(published) if published else None, labels, full)
 
@@ -173,7 +211,6 @@ def html_stories(source, response):
         labels = tuple(filter(None, (ribbon,)))
         card = anchor.find_parent(class_="news-card") if source["id"] == "kan11" else None
         if card is not None:
-            # This is often dateModified; the article date takes precedence.
             timestamp = card.select_one("[data-date-utc]")
             when = parse_date(timestamp["data-date-utc"], timezone.utc) if timestamp else when
         excerpt = plain_text(description)
@@ -195,8 +232,9 @@ def read_listing(source):
             if combined:
                 return list(combined.values())[:45], "", f"{listing['kind']} {response.url}"
             errors.append(f"{urlsplit(listing['url']).hostname}{urlsplit(listing['url']).path}: no matching links")
-        except (requests.RequestException, ValueError) as exc:
-            status = exc.response.status_code if isinstance(exc, requests.RequestException) and exc.response is not None else None
+        except Exception as exc:
+            resp = getattr(exc, "response", None)
+            status = getattr(resp, "status_code", None)
             errors.append(f"{urlsplit(listing['url']).hostname}{urlsplit(listing['url']).path}: {status or type(exc).__name__}")
     return [], "; ".join(errors), ""
 
@@ -216,7 +254,7 @@ def _body_text(markup, title, summary):
     doc = BeautifulSoup(markup, "html.parser")
     for node in doc.select(
         "script, style, figure, figcaption, nav, aside, header, footer, h1, h2, h3, "
-        ".read-more, .related-articles, .post-footer, .link-more"
+        ".read-more, .related-articles, .post-footer, .link-more, .sharedaddy, .jp-relatedposts"
     ):
         node.decompose()
     paragraphs = [plain_text(node) for node in doc.select("p")]
@@ -227,13 +265,61 @@ def _body_text(markup, title, summary):
     paragraphs = [
         line for line in paragraphs
         if line and line.rstrip(" .?!:") not in (title_only, summary_only)
-        and not re.match(r"^(?:The post |הפוסט .+ הופיע לראשונה|לכתבה המלאה)", line, re.I)
+        and not re.match(r"^(?:The post |הפוסט .+ הופיע לראשונה|לכתבה המלאה|הכתבה .+ הופיעה לראשונה)", line, re.I)
     ]
     body = "\n".join(paragraphs)
     normalized_body = clean(body)
     if len(normalized_body) < 120 or normalized_body == summary_only or summary_only.startswith(normalized_body):
         return ""
     return body
+
+
+def _extract_schema_body(article_schema):
+    raw_body = article_schema.get("articleBody", "")
+    if isinstance(raw_body, list):
+        parts = []
+        for item in raw_body:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                parts.append(str(item.get("text") or item.get("value") or ""))
+        return "\n".join(p for p in parts if p.strip())
+    if isinstance(raw_body, dict):
+        return str(raw_body.get("text") or raw_body.get("value") or "")
+    return raw_body if isinstance(raw_body, str) else ""
+
+
+def _extract_html_body(doc, source, area, headline, summary):
+    selectors = [
+        '[itemprop="articleBody"]',
+        BODY_SELECTORS.get(source["id"], ""),
+        "article .article-content, article .article-body, article .entry-content",
+    ]
+    best = ""
+    for sel in selectors:
+        if not sel:
+            continue
+        for node in doc.select(sel):
+            candidate = _body_text(str(node), headline, summary)
+            if len(candidate) > len(best):
+                best = candidate
+    if best:
+        return best
+
+    if area is not None:
+        fallback_paragraphs = []
+        for p in area.select("p"):
+            if p.find_parent(["header", "footer", "nav", "aside", "figure"]):
+                continue
+            txt = plain_text(p)
+            if len(txt) >= 35 and not STANDALONE_DISCLOSURE.search(txt):
+                fallback_paragraphs.append(txt)
+        joined = "\n".join(fallback_paragraphs)
+        normalized = clean(joined)
+        if len(normalized) >= 120 and normalized != clean(summary):
+            return joined
+
+    return ""
 
 
 def inspect_article(source, story):
@@ -250,7 +336,7 @@ def inspect_article(source, story):
             response = fetch(source, url)
             if canonical_url(source, story.url, response.url) == story.url:
                 break
-        except (requests.RequestException, ValueError):
+        except Exception:
             continue
     else:
         return (story, "") if story.body else (None, "unavailable")
@@ -288,7 +374,6 @@ def inspect_article(source, story):
     area = doc.select_one('[itemprop="articleBody"], article, main')
     if area:
         heading = area.select_one("h1")
-        # Disclosure elements normally appear in the article header or opening byline.
         disclosure = area.select_one(SPONSORED_NODES)
         labels_at_top = area.select("header p, header span, h1 + p, h1 + div, [class*='byline' i]")[:16]
         if disclosure is not None or any(
@@ -302,16 +387,15 @@ def inspect_article(source, story):
             return None, "sponsored"
         if sum(bool(re.match(r"^\d{1,2}:\d{2}\s*(?:[-–—|]|$)", p)) for p in paragraphs[:20]) >= 3:
             return None, "live-or-brief"
-    body = _body_text(article_schema.get("articleBody", ""), headline, summary)
+
+    body = _body_text(_extract_schema_body(article_schema), headline, summary)
     if not body:
-        content = doc.select_one(f'[itemprop="articleBody"], {BODY_SELECTORS[source["id"]]}')
-        if content is None and article_schema and area and area.name == "article":
-            content = area
-        if content is not None:
-            body = _body_text(str(content), headline, summary)
-    body = body or story.body
+        body = _extract_html_body(doc, source, area, headline, summary)
+    if len(story.body) > len(body):
+        body = story.body
     if not body:
         return None, "body-unavailable"
+
     published = parse_date(article_schema.get("datePublished") or meta.get("article:published_time")
                            or meta.get("datePublished")) or story.published
     return replace(story, title=headline, summary=summary, published=published, body=body), ""
