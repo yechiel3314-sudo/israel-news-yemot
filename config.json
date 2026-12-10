@@ -1,4 +1,5 @@
 {
+  "yemot_root": "3/1",
   "poll_seconds": 180,
   "min_minutes_between_uploads": 12,
   "max_uploads_24h": 18,
@@ -6,6 +7,7 @@
   "max_story_age_minutes": 150,
   "max_pending_per_source": 3,
   "startup_latest_per_source": 0,
+  "max_excerpt_chars": 480,
   "sources": [
     {
       "id": "kan11",
@@ -24,7 +26,7 @@
     },
     {
       "id": "n12",
-      "name": "אן 12",
+      "name": "קשת 12",
       "extension": 2,
       "hosts": [
         "n12.co.il",
@@ -82,21 +84,21 @@
       ]
     },
     {
-      "id": "ynet",
-      "name": "ווינט",
+      "id": "walla",
+      "name": "וואלה",
       "extension": 5,
       "hosts": [
-        "ynet.co.il"
+        "walla.co.il"
       ],
-      "article_path": "^/news/article/[a-z0-9]+/?$",
+      "article_path": "^/item/[0-9]+/?$",
       "listings": [
         {
           "kind": "rss",
-          "url": "https://www.ynet.co.il/Integration/StoryRss2.xml"
+          "url": "https://rss.walla.co.il/feed/1"
         },
         {
           "kind": "html",
-          "url": "https://www.ynet.co.il/news"
+          "url": "https://news.walla.co.il/"
         }
       ]
     }
