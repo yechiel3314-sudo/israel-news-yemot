@@ -15,6 +15,21 @@ import requests
 ISRAEL = ZoneInfo("Asia/Jerusalem")
 TIMEOUT = (6, 12)
 ARTICLE_SCAN_LIMIT = 6
+SESSION = requests.Session()
+BROWSER_HEADERS = {
+    "Accept-Language": "he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+    "Sec-Ch-Ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+    "Sec-Ch-Ua-Mobile": "?0",
+    "Sec-Ch-Ua-Platform": '"Windows"',
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
+    "Upgrade-Insecure-Requests": "1",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+}
 SPONSORED = re.compile(
     r"(?<!\w)(?:תוכן\s+(?:ממומן|שיווקי|פרסומי)|כתבה\s+(?:ממומנת|שיווקית|פרסומית)|"
     r"(?:בשיתוף|בחסות|במימון)(?=\s)|ממומ(?:ן|נת|נים|נות)|פרסומת|פרסומי(?:ת)?|שיווקי(?:ת)?|מודעה|"
@@ -91,11 +106,12 @@ def canonical_url(source, base, link):
                        path, "", ""))
 
 
-def fetch(source, url, accept="text/html, */*"):
+def fetch(source, url, accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"):
+    headers = dict(BROWSER_HEADERS, Accept=accept)
     for _ in range(5):
         if not publisher_url(source, url):
             raise ValueError("publisher redirected to a different domain")
-        response = requests.get(url, headers={"Accept": accept}, timeout=TIMEOUT, allow_redirects=False)
+        response = SESSION.get(url, headers=headers, timeout=TIMEOUT, allow_redirects=False)
         if response.is_redirect:
             url = urljoin(url, response.headers["Location"])
             continue
@@ -178,7 +194,7 @@ def read_listing(source):
     for listing in source["listings"]:
         try:
             is_rss = listing["kind"] == "rss"
-            response = fetch(source, listing["url"], "application/rss+xml, */*" if is_rss else "text/html, */*")
+            response = fetch(source, listing["url"], "application/rss+xml, */*" if is_rss else "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
             iterator = rss_stories(source, response) if is_rss else html_stories(source, response)
             for item in iterator:
                 old = combined.get(item.url)
