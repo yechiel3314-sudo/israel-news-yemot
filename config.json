@@ -1,13 +1,15 @@
 {
   "yemot_root": "3/1",
-  "poll_seconds": 180,
-  "min_minutes_between_uploads": 12,
+  "poll_seconds": 30,
+  "max_queue_size": 10,
   "max_uploads_24h": 18,
   "max_per_source_24h": 5,
   "max_story_age_minutes": 150,
   "max_pending_per_source": 3,
   "startup_latest_per_source": 1,
   "max_excerpt_chars": 480,
+  "max_files_per_folder": 800,
+  "retry_fairness_after": 3,
   "sources": [
     {
       "id": "kan11",
@@ -78,12 +80,16 @@
           "url": "https://www.c14.co.il/feed/"
         },
         {
+          "kind": "rss",
+          "url": "https://www.c14.co.il/rss/"
+        },
+        {
           "kind": "html",
           "url": "https://www.c14.co.il/"
         },
         {
-          "kind": "rss",
-          "url": "https://www.now14.co.il/feed/"
+          "kind": "html",
+          "url": "https://www.c14.co.il/news/"
         }
       ]
     },
