@@ -47,12 +47,12 @@
       "article_path": "^/news-(?:politics|israel|diplomatic|military|world|law|science|health|money|environment|local)/[0-9]{4}_q[1-4]/Article-[a-z0-9]+\\.htm$",
       "listings": [
         {
-          "kind": "html",
-          "url": "https://www.n12.co.il/"
-        },
-        {
           "kind": "rss",
           "url": "https://rcs.mako.co.il/rss/news-israel.xml"
+        },
+        {
+          "kind": "html",
+          "url": "https://www.n12.co.il/"
         }
       ]
     },
@@ -94,12 +94,12 @@
           "url": "https://www.c14.co.il/feed/"
         },
         {
-          "kind": "html",
-          "url": "https://www.c14.co.il/"
-        },
-        {
           "kind": "rss",
           "url": "https://www.now14.co.il/feed/"
+        },
+        {
+          "kind": "html",
+          "url": "https://www.c14.co.il/"
         }
       ]
     },
