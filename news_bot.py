@@ -19,7 +19,7 @@ from gtts.tts import gTTSError
 import requests
 from waitress import serve
 
-from publishers import ARTICLE_SCAN_LIMIT, Story, canonical_url, inspect_article, read_listing, reason_to_skip
+from publishers import ARTICLE_SCAN_LIMIT, inspect_article, read_listing, reason_to_skip
 from speech import generate_structured_audio
 
 LOG = logging.getLogger("israel-news")
@@ -28,7 +28,7 @@ DAY = 86400
 DAY_LIMIT = 24 * 3600
 STATUS_LOCK = Lock()
 STATUS = {"mode": "starting", "queued": 0, "sources": {}, "sent_last_24h": 0}
-ROOT = os.getenv("YEMOT_NEWS_ROOT", "").strip().strip("/")
+ROOT = ""
 DRY_RUN = os.getenv("DRY_RUN", "").strip() == "1"
 YEMOT_API = "https://www.call2all.co.il/ym/api"
 app = Flask(__name__)
@@ -41,7 +41,8 @@ def config():
     with (HERE / "config.json").open(encoding="utf-8") as handle:
         settings = json.load(handle)
     numbers = ("poll_seconds", "min_minutes_between_uploads", "max_uploads_24h",
-               "max_per_source_24h", "max_story_age_minutes", "max_pending_per_source")
+               "max_per_source_24h", "max_story_age_minutes", "max_pending_per_source",
+               "max_excerpt_chars")
     for key in numbers:
         if not isinstance(settings[key], int) or settings[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
@@ -61,8 +62,6 @@ def story_words(value):
 
 
 def similar(a, b):
-    if a["source"] != b["source"]:
-        return False
     if a["url"] == b["url"]:
         return True
     left, right = normalize(a["title"]), normalize(b["title"])
@@ -96,7 +95,7 @@ def scan_source(source, settings, seen, initialized, now):
     age = settings["max_story_age_minutes"] * 60
     if not initialized and settings["startup_latest_per_source"] == 0:
         return source["id"], [], [item.url for item in stories], "", {"startup_baseline": len(stories)}
-    ordered = sorted(stories, key=lambda item: item.published or 0, reverse=True)
+    ordered = sorted(stories, key=lambda item: item.published or now, reverse=True)
     inspected = 0
     for story in ordered:
         if story.url in seen:
@@ -117,7 +116,7 @@ def scan_source(source, settings, seen, initialized, now):
         story, why = inspect_article(source, story)
         if story is None:
             reasons[why] += 1
-            if why not in ("unavailable", "body-unavailable"):
+            if why != "unavailable":
                 checked.append(ordered_story_url)
             continue
         checked.append(story.url)
@@ -163,17 +162,9 @@ def scan(settings, state):
                         if now - item["published"] <= settings["max_story_age_minutes"] * 60]
     state["sent"] = [item for item in state["sent"] if now - item["sent_at"] < 2 * DAY]
     state["seen"] = {url: stamp for url, stamp in state["seen"].items() if now - stamp < 7 * DAY}
-    for old_url, stamp in list(state["seen"].items()):
-        if old_url.startswith("https://"):
-            for source in settings["sources"]:
-                url = canonical_url(source, "", old_url)
-                if url:
-                    state["seen"].setdefault(f"{source['id']}|{url}", stamp)
-            del state["seen"][old_url]
     candidates = []
     with ThreadPoolExecutor(max_workers=len(settings["sources"])) as pool:
-        jobs = [pool.submit(scan_source, source, settings,
-                            {url.split("|", 1)[1] for url in state["seen"] if url.startswith(f"{source['id']}|")},
+        jobs = [pool.submit(scan_source, source, settings, set(state["seen"]),
                             source["id"] in state["initialized"], now) for source in settings["sources"]]
         for job in jobs:
             try:
@@ -189,7 +180,7 @@ def scan(settings, state):
             LOG.info("[%s] Eligible=%s filtered=%s", name, len(items), reasons)
             if name not in state["initialized"]:
                 state["initialized"].append(name)
-            state["seen"].update({f"{name}|{url}": now for url in checked})
+            state["seen"].update(dict.fromkeys(checked, now))
             candidates.extend(items)
 
     for item in sorted(candidates, key=lambda entry: entry["published"], reverse=True):
@@ -244,6 +235,16 @@ class Yemot:
         return confirmed
 
 
+def limited_excerpt(text, maximum):
+    if len(text) <= maximum:
+        return text
+    head = text[:maximum]
+    endings = list(re.finditer(r"[.!?](?=\s)", head))
+    if endings and endings[-1].end() > maximum // 2:
+        return head[:endings[-1].end()]
+    return head.rsplit(" ", 1)[0].rstrip(",;:-") + "."
+
+
 def publish_one(settings, state, state_path, yemot):
     now = time.time()
     if now - state["last_attempt"] < settings["min_minutes_between_uploads"] * 60:
@@ -263,20 +264,11 @@ def publish_one(settings, state, state_path, yemot):
     with tempfile.TemporaryDirectory(prefix="israel-news-") as folder:
         file = Path(folder) / "news.wav"
         try:
-            body = item.get("body")
-            if not body:
-                story = Story(item["source"], item["url"], item["title"], item.get("summary", ""),
-                              item.get("published"), tuple(item.get("labels") or ()))
-                article, reason = inspect_article(source, story)
-                if article is None:
-                    if reason not in ("unavailable", "body-unavailable"):
-                        state["pending"].remove(item)
-                        LOG.info("[%s] Skipped %s", item["source"], reason)
-                        return
-                    raise RuntimeError("Full article body unavailable")
-                body = item["body"] = article.body
             token = "" if DRY_RUN else yemot.session_token()
-            if not generate_structured_audio(body, str(file), folder):
+            excerpt = limited_excerpt(item["summary"], settings["max_excerpt_chars"])
+            title = item["title"].rstrip(".")
+            narration = f"{source['name']}. {title}.\n{excerpt}"
+            if not generate_structured_audio(narration, str(file), folder):
                 raise RuntimeError("No audio produced")
         except (OSError, ValueError, RuntimeError, requests.RequestException, gTTSError, subprocess.SubprocessError) as exc:
             item["attempts"] = item.get("attempts", 0) + 1
@@ -290,7 +282,6 @@ def publish_one(settings, state, state_path, yemot):
         state["pending"].remove(item)
         state["last_attempt"] = time.time()
         publication = dict(item, sent_at=state["last_attempt"], outcome="attempted")
-        publication.pop("body", None)
         state["sent"].append(publication)
         save_state(state_path, state)
         if DRY_RUN:
@@ -365,11 +356,11 @@ def check(settings):
                     continue
                 checked += 1
                 usable, reason = inspect_article(src, story)
-                if usable and usable.body and usable.published is not None:
-                    LOG.info("[%s] Full publisher body verified (%s chars), %s", src["id"], len(usable.body),
+                if usable and usable.published is not None:
+                    LOG.info("[%s] Publisher excerpt verified (%s chars), %s", src["id"], len(usable.summary),
                              "recent" if is_fresh(usable, now, settings["max_story_age_minutes"] * 60) else "older")
                     break
-                if checked >= ARTICLE_SCAN_LIMIT:
+                if checked >= 4:
                     LOG.warning("[%s] No usable article in checked samples (%s)", src["id"], reason)
                     ok = False
                     break
@@ -387,6 +378,7 @@ if __name__ == "__main__":
     settings = config()
     if args.check:
         raise SystemExit(check(settings))
+    ROOT = os.getenv("YEMOT_NEWS_ROOT", "").strip().strip("/") or str(settings.get("yemot_root", "")).strip().strip("/")
     yemot = Yemot()
     if DRY_RUN or (re.fullmatch(r"[0-9]+(?:/[0-9]+)*", ROOT) and yemot.configured):
         Thread(target=worker, args=(settings, yemot), daemon=True, name="news-worker").start()
