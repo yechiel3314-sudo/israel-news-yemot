@@ -199,7 +199,7 @@ def rss_stories(source, response):
         summary = clean(entry.get("summary", ""))
         full = ""
         for content in entry.get("content", []):
-            candidate = _body_text(content.get("value", ""), title, summary)
+            candidate = _body_text(content.get("value", ""), title, summary, identified_body=True)
             if len(candidate) > len(full):
                 full = candidate
         if not full and entry.get("description"):
@@ -288,7 +288,7 @@ def schema_nodes(value):
         yield from schema_nodes(value.get("@graph"))
 
 
-def _body_text(markup, title, summary):
+def _body_text(markup, title, summary, *, identified_body=False):
     if not isinstance(markup, str) or not markup.strip():
         return ""
     doc = BeautifulSoup(markup, "html.parser")
@@ -304,12 +304,16 @@ def _body_text(markup, title, summary):
     summary_only = clean(summary).rstrip(" .?!:")
     paragraphs = [
         line for line in paragraphs
-        if line and line.rstrip(" .?!:") not in (title_only, summary_only)
+        if line and line.rstrip(" .?!:") != title_only
+        and (identified_body or line.rstrip(" .?!:") != summary_only)
+        and not STANDALONE_DISCLOSURE.search(line)
         and not re.match(r"^(?:The post |הפוסט .+ הופיע לראשונה|לכתבה המלאה|הכתבה .+ הופיעה לראשונה)", line, re.I)
     ]
     body = "\n".join(paragraphs)
     normalized_body = clean(body)
-    if len(normalized_body) < 120 or normalized_body == summary_only or summary_only.startswith(normalized_body):
+    if not re.search(r"[א-תa-zA-Z]", normalized_body):
+        return ""
+    if not identified_body and (len(normalized_body) < 120 or summary_only.startswith(normalized_body.rstrip(" .?!:"))):
         return ""
     return body
 
@@ -340,24 +344,14 @@ def _extract_html_body(doc, source, area, headline, summary):
         if not sel:
             continue
         for node in doc.select(sel):
-            candidate = _body_text(str(node), headline, summary)
+            candidate = _body_text(str(node), headline, summary, identified_body=True)
             if len(candidate) > len(best):
                 best = candidate
     if best:
         return best
 
-    if area is not None:
-        fallback_paragraphs = []
-        for p in area.select("p"):
-            if p.find_parent(["header", "footer", "nav", "aside", "figure", "blockquote"]):
-                continue
-            txt = plain_text(p)
-            if len(txt) >= 35 and not STANDALONE_DISCLOSURE.search(txt):
-                fallback_paragraphs.append(txt)
-        joined = "\n".join(fallback_paragraphs)
-        normalized = clean(joined)
-        if len(normalized) >= 120 and normalized != clean(summary):
-            return joined
+    if area is not None and area.select_one("p"):
+        return _body_text(str(area), headline, summary, identified_body=area.name == "article")
 
     return ""
 
@@ -379,7 +373,7 @@ def inspect_article(source, story):
         except Exception:
             continue
     else:
-        if story.body and len(clean(story.body)) >= 120:
+        if story.body:
             return story, ""
         return None, "unavailable"
     doc = BeautifulSoup(response.content, "html.parser")
@@ -430,9 +424,10 @@ def inspect_article(source, story):
         if sum(bool(re.match(r"^\d{1,2}:\d{2}\s*(?:[-–—|]|$)", p)) for p in paragraphs[:20]) >= 3:
             return None, "live-or-brief"
 
-    body = _body_text(_extract_schema_body(article_schema), headline, summary)
-    if not body:
-        body = _extract_html_body(doc, source, area, headline, summary)
+    body = _body_text(_extract_schema_body(article_schema), headline, summary, identified_body=True)
+    html_body = _extract_html_body(doc, source, area, headline, summary)
+    if not body or (len(html_body) > len(body) and clean(html_body).startswith(clean(body))):
+        body = html_body
     if len(story.body) > len(body):
         body = story.body
     if not body:
