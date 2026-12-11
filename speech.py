@@ -1,10 +1,12 @@
 """Hebrew text normalization and Yemot-compatible speech rendering."""
 from array import array
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
+from itertools import islice
 import html
 import logging
 import os
@@ -22,8 +24,8 @@ from gtts.tts import gTTSError
 logger = logging.getLogger(__name__)
 SPEECH_SPEED = 1.3529
 LINE_PAUSE_SECONDS = 0.35
-TTS_CLAUSE_SPLIT_CHARS = 200
-TTS_PACKED_SEGMENT_CHARS = 96
+TTS_SEGMENT_CHARS = 100
+TTS_PUNCTUATION_WINDOW = 20
 PROGRESS_INTERVAL_SECONDS = 10
 
 
@@ -291,31 +293,28 @@ def clean_for_tts(text):
 
 
 def split_text_by_punctuation(text):
+    """Fill requests like the sports bot while keeping every word."""
     chunks = []
-    for sentence in re.split(r"\n+|(?<=[.!?:])\s+", text):
-        sentence = sentence.strip()
-        # gTTS splits long clauses into requests internally without a sentence pause.
-        if len(sentence) > TTS_CLAUSE_SPLIT_CHARS:
-            clauses = re.split(r"(?<=[,;])\s+", sentence)
-        else:
-            clauses = [sentence]
-        chunks.extend(clause for clause in clauses if re.search(r"[א-תa-zA-Z0-9]", clause))
-    return chunks
-
-
-def pack_speech_segments(text):
-    """Reduce short requests while retaining punctuation and paragraph breaks."""
     for paragraph in text.splitlines():
-        pending = ""
-        for chunk in split_text_by_punctuation(paragraph):
-            if pending and len(pending) + 1 + len(chunk) <= TTS_PACKED_SEGMENT_CHARS:
-                pending += " " + chunk
-                continue
-            if pending:
-                yield pending
-            pending = chunk
-        if pending:
-            yield pending
+        paragraph = paragraph.strip()
+        if not re.search(r"[א-תa-zA-Z0-9]", paragraph):
+            continue
+        while len(paragraph) > TTS_SEGMENT_CHARS:
+            window = paragraph[:TTS_SEGMENT_CHARS + 1]
+            minimum = TTS_SEGMENT_CHARS - TTS_PUNCTUATION_WINDOW
+            cut = window.rfind(" ")
+            for pattern in (r'[.!?](?=\s)', r'[,;:](?=\s)'):
+                boundaries = [match.end() for match in re.finditer(pattern, window) if match.end() >= minimum]
+                if boundaries:
+                    cut = boundaries[-1]
+                    break
+            if cut <= 0:
+                cut = TTS_SEGMENT_CHARS
+            chunks.append(paragraph[:cut].rstrip())
+            paragraph = paragraph[cut:].lstrip()
+        if paragraph:
+            chunks.append(paragraph)
+    return chunks
 
 def soften_phone_audio(output_file):
     with wave.open(output_file, "rb") as source:
@@ -369,11 +368,12 @@ def ensure_silence_file(silence_path, duration=LINE_PAUSE_SECONDS):
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("FFmpeg timed out while creating silence file") from exc
 
-TTS_REQUEST_GAP_SECONDS = 0.6
+TTS_RATE_LIMIT_GAP_SECONDS = 0.6
 _tts_request_slots = BoundedSemaphore(2)
 _tts_timing_lock = Lock()
 _next_tts_request_at = 0.0
 _tts_resume_at = 0.0
+_tts_request_gap = 0.0
 
 
 class TTSRateLimited(RuntimeError):
@@ -403,15 +403,15 @@ def _wait_for_tts_turn():
                 raise TTSRateLimited(int(_tts_resume_at - now) + 1)
             delay = _next_tts_request_at - now
             if delay <= 0:
-                _next_tts_request_at = now + TTS_REQUEST_GAP_SECONDS
+                _next_tts_request_at = now + _tts_request_gap
                 return
         time.sleep(delay)
 
 
 @lru_cache(maxsize=96)
 def _fetch_speech_mp3(text):
-    global _tts_resume_at
-    tts = gTTS(text=text, lang="iw", timeout=(10, 60))
+    global _tts_resume_at, _tts_request_gap
+    tts = gTTS(text=text, lang="iw", timeout=(10, 60), tokenizer_func=split_text_by_punctuation)
     audio = bytearray()
     with closing(tts.stream()) as stream:
         for _ in tts.get_bodies():
@@ -427,6 +427,7 @@ def _fetch_speech_mp3(text):
                         retry_after = _tts_retry_after(response)
                         with _tts_timing_lock:
                             _tts_resume_at = max(_tts_resume_at, time.monotonic() + max(300, retry_after))
+                            _tts_request_gap = TTS_RATE_LIMIT_GAP_SECONDS
                         raise TTSRateLimited(retry_after) from exc
                     if response is not None:
                         raise RuntimeError(f"Google gTTS returned HTTP {response.status_code}") from None
@@ -441,12 +442,28 @@ def _render_segments(chunks, parallel):
         yield from map(_fetch_speech_mp3, chunks)
         return
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix="news13-tts") as pool:
-        for start in range(0, len(chunks), 2):
-            yield from pool.map(_fetch_speech_mp3, chunks[start:start + 2])
+        remaining = iter(chunks)
+        pending = deque(pool.submit(_fetch_speech_mp3, chunk) for chunk in islice(remaining, 3))
+        try:
+            while pending:
+                audio = pending.popleft().result()
+                chunk = next(remaining, None)
+                if chunk is not None:
+                    pending.append(pool.submit(_fetch_speech_mp3, chunk))
+                yield audio
+        finally:
+            for future in pending:
+                future.cancel()
 
 
 def generate_structured_audio(text, output_file, workdir, *, parallel=False):
-    chunks = list(pack_speech_segments(clean_for_tts(text)))
+    chunks = []
+    paragraph_ends = set()
+    for paragraph in clean_for_tts(text).splitlines():
+        parts = split_text_by_punctuation(paragraph)
+        if parts:
+            chunks.extend(parts)
+            paragraph_ends.add(len(chunks))
     if not chunks:
         logger.warning("  -> No readable text (Hebrew/English) found after cleaning. Skipping.")
         return False
@@ -468,7 +485,7 @@ def generate_structured_audio(text, output_file, workdir, *, parallel=False):
                 with open(seg_file, "wb") as handle:
                     handle.write(audio)
                 concat_entries.append(seg_file)
-                if number < total:
+                if number < total and number in paragraph_ends:
                     concat_entries.append(silence_file)
             logger.info("Google TTS: completed %d/%d segments", total, total)
 
@@ -491,7 +508,7 @@ def generate_structured_audio(text, output_file, workdir, *, parallel=False):
             "-ar", "8000", "-ac", "1", "-vn", "-c:a", "pcm_s16le", output_file,
         ]
         with log_while_waiting("FFmpeg WAV encoding"):
-            if total > 1:
+            if len(paragraph_ends) > 1:
                 ensure_silence_file(silence_file, LINE_PAUSE_SECONDS)
             try:
                 subprocess.run(
