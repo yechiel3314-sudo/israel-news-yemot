@@ -19,13 +19,16 @@ from flask import Flask, jsonify
 import requests
 from waitress import serve
 
-from publishers import ARTICLE_SCAN_LIMIT, inspect_article, read_listing, reason_to_skip
-from speech import TTSRateLimited, generate_structured_audio
+from publishers import ARTICLE_SCAN_LIMIT, C14_SOCIAL_FEED, inspect_article, read_listing, reason_to_skip
+from speech import TTSRateLimited, generate_structured_audio, log_while_waiting
 
 LOG = logging.getLogger("israel-news")
 HERE = Path(__file__).resolve().parent
 DAY = 86400
 QUEUE_KEEP_AFTER_TRIM = 2
+ARTICLE_FETCH_WORKERS = 3
+C14_WEBSITE_RETRY_SECONDS = 300
+_c14_website_retry_at = 0.0
 STATE_LOCK = Lock()
 STATUS_LOCK = Lock()
 STATUS = {"mode": "starting", "queued": 0, "retry_pending": 0, "sources": {}, "sent_last_24h": 0}
@@ -69,6 +72,36 @@ def is_fresh(story, now, age):
 
 
 def scan_source(source, settings, seen, initialized, now):
+    global _c14_website_retry_at
+    if source["id"] != "c14" or not source.get("social_fallback"):
+        return scan_listing(source, settings, seen, initialized, now)
+    backup = dict(source, listings=[{"kind": "c14-social", "url": C14_SOCIAL_FEED}])
+    if time.monotonic() < _c14_website_retry_at:
+        result = scan_listing(backup, settings, seen, initialized, now)
+        if not result[3]:
+            return result
+        _c14_website_retry_at = 0.0
+
+    primary = scan_listing(source, settings, seen, initialized, now)
+    name, items, checked, primary_error, primary_reasons, listing = primary
+    if items or not (primary_error or primary_reasons.get("unavailable") or primary_reasons.get("body-unavailable")):
+        return primary
+
+    _, backup_items, backup_checked, backup_error, backup_reasons, backup_listing = scan_listing(
+        backup, settings, seen, initialized, now,
+    )
+    if backup_error:
+        if primary_error:
+            return name, [], [], f"{primary_error}; {backup_error}", {}, ""
+        return primary
+    if ": 403" in primary_error:
+        _c14_website_retry_at = time.monotonic() + C14_WEBSITE_RETRY_SECONDS
+    reasons = dict(Counter(primary_reasons) + Counter(backup_reasons))
+    chosen_listing = backup_listing if backup_items or primary_error else listing
+    return name, backup_items, checked + backup_checked, "", reasons, chosen_listing
+
+
+def scan_listing(source, settings, seen, initialized, now):
     stories, error, listing = read_listing(source)
     if error:
         return source["id"], [], [], error, {}, listing
@@ -79,7 +112,7 @@ def scan_source(source, settings, seen, initialized, now):
     if baseline:
         return source["id"], [], [story.url for story in stories], "", {}, listing
     ordered = sorted(stories, key=lambda story: story.published or now, reverse=True)
-    inspected = 0
+    to_inspect = []
     for story in ordered:
         if story.url in seen:
             continue
@@ -90,10 +123,24 @@ def scan_source(source, settings, seen, initialized, now):
             checked.append(story.url)
             reasons[why] += 1
             continue
-        if inspected >= ARTICLE_SCAN_LIMIT:
+        if len(to_inspect) >= ARTICLE_SCAN_LIMIT:
             break
-        inspected += 1
-        article, why = inspect_article(source, story)
+        to_inspect.append(story)
+
+    def inspect(story):
+        try:
+            return inspect_article(source, story)
+        except Exception as exc:
+            LOG.warning("  [%s] Article inspection failed (%s)", source["id"], type(exc).__name__)
+            return None, "unavailable"
+
+    if len(to_inspect) > 1:
+        with ThreadPoolExecutor(max_workers=ARTICLE_FETCH_WORKERS) as pool:
+            articles = list(pool.map(inspect, to_inspect))
+    else:
+        articles = [inspect(story) for story in to_inspect]
+
+    for story, (article, why) in zip(to_inspect, articles):
         if article is None:
             reasons[why] += 1
             if why in ("unavailable", "body-unavailable"):
@@ -213,6 +260,8 @@ def scan(settings, state, scan_number=0, state_path=None):
             kinds[kind] += 1
             if listing and previous.get("listing") != listing and kind == "html":
                 LOG.warning("  [%s] Using direct publisher page scraper. Source: %s", name, listing.split(" ", 1)[1])
+            if listing and previous.get("listing") != listing and kind == "c14-social":
+                LOG.info("  [%s] Using public updates linked to @C14_news. Source: %s", name, C14_SOCIAL_FEED)
             if reasons:
                 LOG.info("  [%s] Filtered: %s", name, reasons)
             if name not in state["initialized"] and (items or not settings["startup_latest_per_source"]):
@@ -241,10 +290,10 @@ def scan(settings, state, scan_number=0, state_path=None):
         if new_counts:
             LOG.info("New articles detected: %s", ", ".join(f"{name}: +{n}" for name, n in new_counts.items()))
         LOG.info(
-            "Scan #%04d complete: sources %s/%s OK (RSS %s, WordPress 0, direct pages %s) | "
+            "Scan #%04d complete: sources %s/%s OK (RSS %s, direct pages %s, social fallback %s) | "
             "+%s detected | duplicates feed %s | discarded %s | trims %s | waiting %s/%s | "
             "retry pending %s | bootstrap %s/%s. Next scan in %ss.",
-            scan_number, sum(kinds.values()), len(results), kinds["rss"], kinds["html"], added, duplicates,
+            scan_number, sum(kinds.values()), len(results), kinds["rss"], kinds["html"], kinds["c14-social"], added, duplicates,
             discarded, int(dropped > 0), len(queue), settings["max_queue_size"], len(retries),
             len(state["initialized"]), len(results), settings["poll_seconds"],
         )
@@ -274,6 +323,7 @@ class Yemot:
         self.phone = os.getenv("YEMOT_PHONE", "").strip()
         self.password = os.getenv("YEMOT_PASS", "").strip()
         self.login_after = 0
+        self.login_lock = Lock()
         self.uploads_file = Path(os.getenv("STATE_DIR", str(HERE / "runtime"))) / "yemot_uploads.json"
 
     @property
@@ -281,6 +331,10 @@ class Yemot:
         return self.static_token or bool(self.phone and self.password)
 
     def session_token(self, force_refresh=False):
+        with self.login_lock:
+            return self._session_token(force_refresh)
+
+    def _session_token(self, force_refresh):
         if self.token and not force_refresh:
             return self.token
         if time.monotonic() < self.login_after:
@@ -390,7 +444,7 @@ class Yemot:
                            yemot_path, type(exc).__name__)
 
     def upload(self, file, path, token, max_files):
-        with file.open("rb") as audio:
+        with log_while_waiting(f"Yemot UploadFile [{path}]"), file.open("rb") as audio:
             response = requests.post(f"{YEMOT_API}/UploadFile",
                                      params={"token": token, "path": path, "autoNumbering": "true", "convertAudio": "1"},
                                      files={"file": ("news.wav", audio, "audio/wav")}, timeout=(15, 240))
@@ -398,7 +452,13 @@ class Yemot:
         result = response.json()
         confirmed = result.get("responseStatus") == "OK"
         if confirmed:
-            self.cleanup_folder(path, result, token, max_files)
+            uploaded_path = _yemot_path_parts(result.get("path"))
+            if uploaded_path and uploaded_path[:-1] != _yemot_path_parts(path):
+                LOG.error("Yemot returned an upload path outside the destination %s", path)
+                return False
+            LOG.info("Yemot accepted the audio for %s", path)
+            with log_while_waiting(f"Yemot recording cleanup [{path}]"):
+                self.cleanup_folder(path, result, token, max_files)
         elif not self.static_token:
             self.token = ""
         return confirmed
@@ -410,6 +470,49 @@ def safe_error(exc):
     if isinstance(exc, RuntimeError):
         return str(exc)
     return type(exc).__name__
+
+
+def source_route(source):
+    return f"ivr2:{ROOT}/{source['extension']}/"
+
+
+def check_yemot_routes(settings, yemot):
+    destinations = {source["id"]: source_route(source) for source in settings["sources"]}
+    with STATUS_LOCK:
+        STATUS["routes"] = {name: {"path": path, "status": "checking"} for name, path in destinations.items()}
+    try:
+        token = yemot.session_token()
+    except Exception as exc:
+        LOG.warning("Yemot route check could not authenticate (%s)", safe_error(exc))
+        with STATUS_LOCK:
+            for route in STATUS["routes"].values():
+                route["status"] = "auth-error"
+        return False
+
+    def check_route(item):
+        name, path = item
+        try:
+            response = requests.get(YEMOT_LIST_URL, params={"token": token, "path": path}, timeout=(5, 12))
+            response.raise_for_status()
+            data = response.json()
+            actual_path = data.get("thisPath")
+            if data.get("responseStatus") != "OK":
+                status = "rejected"
+            elif _yemot_path_parts(actual_path) != _yemot_path_parts(path):
+                status = "path-mismatch" if actual_path else "path-unconfirmed"
+            else:
+                status = "verified"
+        except Exception as exc:
+            LOG.warning("Yemot route check [%s] %s (%s)", name, path, safe_error(exc))
+            status = "request-failed"
+        with STATUS_LOCK:
+            STATUS["routes"][name]["status"] = status
+        LOG.info("Yemot route [%s] -> %s | %s", name, path, status)
+        return status == "verified"
+
+    with ThreadPoolExecutor(max_workers=min(5, max(1, len(destinations)))) as pool:
+        results = list(pool.map(check_route, destinations.items()))
+    return bool(results) and all(results)
 
 
 def choose_next_item(settings, state, now):
@@ -460,7 +563,7 @@ def publish_step(settings, state, state_path, yemot):
             save_state(state_path, state)
         return True
     name = source["name"]
-    path = f"ivr2:{ROOT}/{source['extension']}/"
+    path = source_route(source)
     started = time.monotonic()
     with STATUS_LOCK:
         STATUS.update(queued=waiting, active={"source": item["source"], "path": path, "started_at": int(time.time())})
@@ -493,7 +596,8 @@ def publish_step(settings, state, state_path, yemot):
                     LOG.info("  DRY_RUN: audio generated; upload skipped for [%s].", name)
                 else:
                     LOG.info("  Uploading [%s] -> %s", name, path)
-                    token = yemot.session_token()
+                    with log_while_waiting("Yemot authentication"):
+                        token = yemot.session_token()
                     if not yemot.upload(file, path, token, settings["max_files_per_folder"]):
                         raise RuntimeError("Yemot did not confirm upload")
                     outcome = "confirmed"
@@ -576,10 +680,12 @@ def worker(settings, yemot):
              ", ".join(source["id"] for source in settings["sources"]))
     with STATUS_LOCK:
         STATUS["mode"] = "dry-run" if DRY_RUN else "running"
+    if not DRY_RUN:
+        Thread(target=check_yemot_routes, args=(settings, yemot), daemon=True, name="yemot-route-check").start()
     Thread(target=scanner_loop, args=(settings, state, state_path), daemon=True, name="news-scanner").start()
     while True:
         try:
-            publish_step(settings, state, state_path, yemot)
+            worked = publish_step(settings, state, state_path, yemot)
             with STATE_LOCK, STATUS_LOCK:
                 now = time.time()
                 STATUS.update(queued=len(state["queue"]), retry_pending=len(state["retry_queue"]),
@@ -588,7 +694,9 @@ def worker(settings, yemot):
                               tts_resume_at=state.get("tts_resume_at", 0))
         except Exception as exc:
             LOG.error("Worker error: %s", safe_error(exc))
-        time.sleep(1)
+            worked = False
+        if not worked:
+            time.sleep(1)
 
 
 @app.get("/")
@@ -600,6 +708,12 @@ def health():
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)-7s | %(message)s", datefmt="%H:%M:%S", stream=sys.stdout)
+    build = hashlib.sha256()
+    for filename in ("news_bot.py", "publishers.py", "speech.py", "config.json"):
+        build.update((HERE / filename).read_bytes())
+    deployment = {"build": build.hexdigest()[:12], "commit": os.getenv("RENDER_GIT_COMMIT", "").strip()[:12]}
+    STATUS["deployment"] = deployment
+    LOG.info("Deployment build %s | Git commit %s", deployment["build"], deployment["commit"] or "unavailable")
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true", help="Check public sources without sending to Yemot")
     args = parser.parse_args()
