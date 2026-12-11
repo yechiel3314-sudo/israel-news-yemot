@@ -84,10 +84,19 @@
         "now14.co.il"
       ],
       "article_path": "^/article/[0-9]+/?$",
+      "social_fallback": true,
       "listings": [
         {
           "kind": "rss",
           "url": "https://www.c14.co.il/feed/"
+        },
+        {
+          "kind": "html",
+          "url": "https://www.c14.co.il/"
+        },
+        {
+          "kind": "html",
+          "url": "https://www.c14.co.il/archive/65839"
         },
         {
           "kind": "sitemap",
