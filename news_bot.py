@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import copy
+import hashlib
 from dataclasses import asdict
 import json
 import logging
@@ -24,20 +25,21 @@ from speech import TTSRateLimited, generate_structured_audio
 LOG = logging.getLogger("israel-news")
 HERE = Path(__file__).resolve().parent
 DAY = 86400
+QUEUE_KEEP_AFTER_TRIM = 2
 STATE_LOCK = Lock()
 STATUS_LOCK = Lock()
 STATUS = {"mode": "starting", "queued": 0, "retry_pending": 0, "sources": {}, "sent_last_24h": 0}
 ROOT = ""
 DRY_RUN = os.getenv("DRY_RUN", "").strip() == "1"
 YEMOT_API = "https://www.call2all.co.il/ym/api"
-YEMOT_LIST_URL = f"{YEMOT_API}/GetFilesList"
-YEMOT_DEL_URL = f"{YEMOT_API}/DeleteFile"
+YEMOT_LIST_URL = f"{YEMOT_API}/GetIVR2Dir"
+YEMOT_FILE_ACTION_URL = f"{YEMOT_API}/FileAction"
 app = Flask(__name__)
 
 def config():
     with (HERE / "config.json").open(encoding="utf-8") as handle:
         settings = json.load(handle)
-    settings.setdefault("max_queue_size", 10)
+    settings.setdefault("max_queue_size", 12)
     settings.setdefault("max_files_per_folder", 800)
     settings.setdefault("retry_fairness_after", 3)
     numbers = ("poll_seconds", "max_queue_size", "max_uploads_24h",
@@ -157,6 +159,20 @@ def save_state(path, state):
         temporary.unlink(missing_ok=True)
 
 
+def trim_waiting_queue(settings, state):
+    queue = state["queue"]
+    limit = settings["max_queue_size"]
+    if len(queue) < limit:
+        return 0
+    keep = min(QUEUE_KEEP_AFTER_TRIM, limit - 1)
+    dropped = len(queue) - keep
+    del queue[:dropped]
+    state["queue_resets"] += 1
+    LOG.warning("QUEUE TRIM #%s: removed %s older waiting article(s); kept the %s newest.",
+                state["queue_resets"], dropped, len(queue))
+    return dropped
+
+
 def scan(settings, state, scan_number=0, state_path=None):
     now = time.time()
     with STATE_LOCK:
@@ -206,7 +222,7 @@ def scan(settings, state, scan_number=0, state_path=None):
             state["seen"].update(dict.fromkeys(checked, now))
             candidates.extend(items)
 
-        added, duplicates, resets = 0, 0, 0
+        added, duplicates = 0, 0
         new_counts = Counter()
         active = [state["in_flight"]] if state["in_flight"] else []
         known = state["sent"] + queue + retries + active
@@ -218,26 +234,37 @@ def scan(settings, state, scan_number=0, state_path=None):
             queue.append(item)
             added += 1
             new_counts[item["source"]] += 1
-            if len(queue) >= settings["max_queue_size"]:
-                dropped = len(queue)
-                discarded += dropped
-                queue.clear()
-                resets += 1
-                state["queue_resets"] += 1
-                LOG.warning("QUEUE RESET #%s: waiting queue reached %s; cleared %s waiting article(s). Active article is not affected.",
-                            state["queue_resets"], settings["max_queue_size"], dropped)
+        dropped = trim_waiting_queue(settings, state)
+        discarded += dropped
         if state_path is not None:
             save_state(state_path, state)
         if new_counts:
             LOG.info("New articles detected: %s", ", ".join(f"{name}: +{n}" for name, n in new_counts.items()))
         LOG.info(
             "Scan #%04d complete: sources %s/%s OK (RSS %s, WordPress 0, direct pages %s) | "
-            "+%s detected | duplicates feed %s | discarded %s | resets %s | waiting %s/%s | "
+            "+%s detected | duplicates feed %s | discarded %s | trims %s | waiting %s/%s | "
             "retry pending %s | bootstrap %s/%s. Next scan in %ss.",
             scan_number, sum(kinds.values()), len(results), kinds["rss"], kinds["html"], added, duplicates,
-            discarded, resets, len(queue), settings["max_queue_size"], len(retries),
+            discarded, int(dropped > 0), len(queue), settings["max_queue_size"], len(retries),
             len(state["initialized"]), len(results), settings["poll_seconds"],
         )
+
+
+def _yemot_path_parts(path):
+    if not isinstance(path, str):
+        return ()
+    path = re.sub(r"^(?:ivr2?:|ivr2?/)", "", path, flags=re.IGNORECASE)
+    return tuple(part for part in path.split("/") if part)
+
+
+def _yemot_audio_identity(file):
+    # Verify that a previously tracked name was not reused for a different file.
+    unique_id = file.get("uniqueId")
+    modified_at = file.get("mtime")
+    size = str(file.get("size", ""))
+    if not unique_id or not modified_at or not size.isascii() or not size.isdigit():
+        return None
+    return {"uniqueId": unique_id, "mtime": modified_at, "size": size}
 
 
 class Yemot:
@@ -247,6 +274,7 @@ class Yemot:
         self.phone = os.getenv("YEMOT_PHONE", "").strip()
         self.password = os.getenv("YEMOT_PASS", "").strip()
         self.login_after = 0
+        self.uploads_file = Path(os.getenv("STATE_DIR", str(HERE / "runtime"))) / "yemot_uploads.json"
 
     @property
     def configured(self):
@@ -271,47 +299,107 @@ class Yemot:
         LOG.info("Yemot Login API succeeded; session token cached.")
         return self.token
 
-    def cleanup_folder(self, path, max_files):
-        if DRY_RUN or not self.configured:
+    def cleanup_folder(self, yemot_path, upload_response, token, max_files):
+        if DRY_RUN:
             return
-        clean_path = path.removeprefix("ivr2:").strip("/")
-        if not clean_path:
+        folder_parts = _yemot_path_parts(yemot_path)
+        uploaded_parts = _yemot_path_parts(upload_response.get("path"))
+        if (not uploaded_parts or uploaded_parts[:-1] != folder_parts
+                or not re.fullmatch(r"[0-9]+\.wav", uploaded_parts[-1], re.IGNORECASE)):
+            LOG.warning("Yemot returned no trackable audio path for %s; skipped cleanup", yemot_path)
             return
+
+        uploaded_name = uploaded_parts[-1]
         try:
-            token = self.session_token()
-            resp = requests.get(YEMOT_LIST_URL, params={"token": token, "path": path}, timeout=(8, 30))
-            resp.raise_for_status()
-            data = resp.json()
-            if data.get("responseStatus") != "OK":
+            r = requests.get(
+                YEMOT_LIST_URL,
+                params={"token": token, "path": yemot_path},
+                timeout=(8, 30),
+            )
+            r.raise_for_status()
+            data = r.json()
+            files = data.get("files")
+            if data.get("responseStatus") != "OK" or not isinstance(files, list):
+                LOG.warning("Yemot did not confirm folder listing for %s", yemot_path)
                 return
-            files = data.get("files", []) or data.get("list", []) or data.get("items", [])
-            if isinstance(files, dict) and "file" in files:
-                files = files["file"]
-            audio_files = [
-                f["name"] for f in files
-                if isinstance(f, dict) and str(f.get("name", "")).lower().endswith((".wav", ".mp3"))
-            ]
-            audio_files.sort(reverse=True)
-            if len(audio_files) >= max_files:
-                to_delete = len(audio_files) - max_files + 1
-                deleted = 0
-                for fname in audio_files[:to_delete]:
-                    del_resp = requests.get(YEMOT_DEL_URL, params={"token": token, "path": f"{path}{fname}"}, timeout=(8, 30))
-                    del_resp.raise_for_status()
-                    deleted += 1
-                LOG.info("✅ Yemot cleanup: removed %s old file(s) from %s.", deleted, clean_path)
+
+            audio_files = {
+                file["name"]: _yemot_audio_identity(file) for file in files
+                if (isinstance(file, dict) and isinstance(file.get("name"), str)
+                    and file.get("exists", True) and file["name"].lower().endswith((".wav", ".mp3")))
+            }
+            uploaded_identity = audio_files.get(uploaded_name)
+            uploaded_size = str(upload_response.get("convertedSize") or upload_response.get("size", ""))
+            if not uploaded_identity or uploaded_identity["size"] != uploaded_size:
+                LOG.warning("Yemot did not verify the uploaded audio in %s; skipped cleanup", yemot_path)
+                return
+
+            try:
+                with self.uploads_file.open(encoding="utf-8") as handle:
+                    registry = json.load(handle)
+            except FileNotFoundError:
+                registry = {}
+            if not isinstance(registry, dict):
+                raise ValueError("Invalid Yemot upload registry")
+            account_key = token if self.static_token else self.phone
+            account = hashlib.sha256(account_key.encode("utf-8")).hexdigest()
+            folder_key = "/".join((account, *folder_parts))
+            tracked = registry.get(folder_key, {})
+            if not isinstance(tracked, dict):
+                raise ValueError("Invalid Yemot folder upload registry")
+            # Dict order is upload order, including when an old file name is assigned again.
+            tracked = {
+                name: identity for name, identity in tracked.items()
+                if (name != uploaded_name and re.fullmatch(r"[0-9]+\.wav", name, re.IGNORECASE)
+                    and identity and audio_files.get(name) == identity)
+            }
+            tracked[uploaded_name] = uploaded_identity
+            registry[folder_key] = tracked
+            save_state(self.uploads_file, registry)
+
+            excess = len(audio_files) - max_files
+            for name in list(tracked)[:max(0, excess)]:
+                if name == uploaded_name:
+                    break
+                path = f"{yemot_path.rstrip('/')}/{name}"
+                try:
+                    result = requests.get(
+                        YEMOT_FILE_ACTION_URL,
+                        params={"token": token, "action": "delete", "what": path},
+                        timeout=(8, 30),
+                    )
+                    result.raise_for_status()
+                    deletion = result.json()
+                    reports = deletion.get("reports") or []
+                    confirmed = any(
+                        isinstance(report, dict) and report.get("success") is True
+                        and _yemot_path_parts(report.get("what")) == (*folder_parts, name)
+                        for report in reports
+                    )
+                    if deletion.get("responseStatus") != "OK" or deletion.get("success") is not True or not confirmed:
+                        LOG.warning("Yemot did not confirm deletion of %s", path)
+                        break
+                    tracked.pop(name)
+                    save_state(self.uploads_file, registry)
+                    LOG.info("Yemot cleanup: removed %s", path)
+                except (requests.exceptions.RequestException, ValueError, AttributeError) as exc:
+                    LOG.warning("Yemot deletion failed for %s (%s)", path, type(exc).__name__)
+                    break
         except Exception as exc:
-            LOG.warning("Yemot folder cleanup failed for %s (%s); upload will continue", path, safe_error(exc))
+            LOG.warning("Yemot folder cleanup failed for %s (%s); upload was already confirmed",
+                           yemot_path, type(exc).__name__)
 
     def upload(self, file, path, token, max_files):
-        self.cleanup_folder(path, max_files)
         with file.open("rb") as audio:
             response = requests.post(f"{YEMOT_API}/UploadFile",
                                      params={"token": token, "path": path, "autoNumbering": "true", "convertAudio": "1"},
                                      files={"file": ("news.wav", audio, "audio/wav")}, timeout=(15, 240))
         response.raise_for_status()
-        confirmed = response.json().get("responseStatus") == "OK"
-        if not confirmed and not self.static_token:
+        result = response.json()
+        confirmed = result.get("responseStatus") == "OK"
+        if confirmed:
+            self.cleanup_folder(path, result, token, max_files)
+        elif not self.static_token:
             self.token = ""
         return confirmed
 
@@ -473,6 +561,7 @@ def worker(settings, yemot):
     state_path = state_dir / ("preview.json" if DRY_RUN else "state.json")
     try:
         state = load_state(state_path)
+        trim_waiting_queue(settings, state)
         save_state(state_path, state)
     except (OSError, ValueError, TypeError):
         LOG.error("Unable to read or write state; worker paused to preserve publication history")
