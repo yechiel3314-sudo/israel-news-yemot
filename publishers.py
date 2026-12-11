@@ -22,6 +22,12 @@ ISRAEL = ZoneInfo("Asia/Jerusalem")
 TIMEOUT = (4, 8)
 ARTICLE_SCAN_LIMIT = 6
 SITEMAP_SCAN_LIMIT = 8
+C14_SOCIAL_FEED = "https://t.me/s/Channel14_News"
+C14_SOCIAL_POST = re.compile(r"https://(?:www\.)?(?:x|twitter)\.com/C14_news/status/([0-9]+)(?:[/?#].*)?", re.I)
+C14_SOCIAL_PROMO = re.compile(
+    r"הצטרפו|עקבו אחרינו|בשידור חי|לשידור החי|לריאיון המלא|לראיון המלא|"
+    r"לכתבה המלאה|לצפייה|\bהערב ב[-־]?[\s]*\d|להרשמה"
+)
 IMPERSONATE_PROFILES = ("chrome", "chrome124", "safari15_5")
 DEFAULT_HEADERS = {
     "Accept-Language": "he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -75,6 +81,7 @@ class Story:
     published: float | None = None
     labels: tuple = ()
     body: str = ""
+    origin: str = ""
 
 
 def clean(value):
@@ -135,7 +142,7 @@ def _http_get(url, headers, impersonate="chrome"):
 
 def fetch(source, url, accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"):
     last_exc = None
-    profiles = IMPERSONATE_PROFILES if source["id"] in ("kan11", "c14") else ("chrome",)
+    profiles = IMPERSONATE_PROFILES if source["id"] == "kan11" else ("chrome",)
     for attempt_idx, profile in enumerate(profiles):
         current_url = url
         try:
@@ -232,13 +239,19 @@ def html_stories(source, response):
         if not url:
             continue
         heading = anchor.select_one("h1,h2,h3,h4,.slotTitle,.news-text,.max-lines-3")
-        title = plain_text(heading or anchor)
+        title = plain_text(heading)
+        if not title and source["id"] == "c14":
+            title = clean(anchor.get("aria-label") or anchor.get("title"))
+            if not title:
+                text_parts = (clean(value) for value in anchor.stripped_strings)
+                title = next((part for part in text_parts if 18 <= len(part) <= 180), "")
+        title = title or plain_text(anchor)
         if not 18 <= len(title) <= 180:
             continue
         article = anchor.find_parent("article")
         time_node = anchor.select_one("time[datetime]")
         description = anchor.select_one('[class*="subtitle" i]')
-        if description is not None and time_node is None and article:
+        if time_node is None and article and (description is not None or source["id"] == "c14"):
             time_node = article.select_one("time[datetime]")
         when = parse_date(time_node.get("datetime")) if time_node else None
         ribbon = plain_text(anchor.select_one('[class*="badge" i], [class*="label" i], [class*="category" i]'))
@@ -251,6 +264,42 @@ def html_stories(source, response):
         yield Story(source["id"], url, title, excerpt, when, labels)
 
 
+def c14_social_stories(response):
+    doc = BeautifulSoup(response.content, "html.parser")
+    for post in doc.select(".tgme_widget_message[data-post]"):
+        if post["data-post"].partition("/")[0].casefold() != "channel14_news":
+            continue
+        message = post.select_one(".tgme_widget_message_text")
+        timestamp = post.select_one("time[datetime]")
+        if message is None or timestamp is None:
+            continue
+        original_id = None
+        for link in message.select("a[href]"):
+            match = C14_SOCIAL_POST.fullmatch(link["href"])
+            if match:
+                original_id = match[1]
+                break
+        if not original_id:
+            continue
+        published = parse_date(timestamp["datetime"], timezone.utc)
+        if published is None:
+            continue
+        for link in message.select("a[href]"):
+            link.decompose()
+        for line_break in message.select("br"):
+            line_break.replace_with("\n")
+        lines = [clean(line) for line in message.get_text().splitlines()]
+        body = "\n".join(line for line in lines if line and not re.fullmatch(r"C14\W*", line, re.I))
+        if (len(re.findall(r"[א-ת]{2,}", body)) < 10
+                or body.endswith(("…", "...")) or C14_SOCIAL_PROMO.search(body)):
+            continue
+        url = f"https://x.com/C14_news/status/{original_id}"
+        headline = body.splitlines()[0][:180]
+        if reason_to_skip(headline, body, url=url):
+            continue
+        yield Story("c14", url, headline, published=published, body=body, origin="c14-social")
+
+
 def read_listing(source):
     errors = []
     combined = {}
@@ -258,13 +307,15 @@ def read_listing(source):
         try:
             kind = listing["kind"]
             accept = "application/rss+xml, application/xml, text/xml, */*" if kind in ("rss", "sitemap") else "text/html, */*"
-            response = fetch(source, listing["url"], accept)
-            if kind == "rss":
-                iterator = rss_stories(source, response)
-            elif kind == "sitemap":
-                iterator = sitemap_stories(source, response)
+            if kind == "c14-social":
+                response = requests.get(C14_SOCIAL_FEED, timeout=TIMEOUT, allow_redirects=False)
+                if response.status_code != 200:
+                    raise requests.HTTPError(f"HTTP {response.status_code}", response=response)
+                iterator = c14_social_stories(response)
             else:
-                iterator = html_stories(source, response)
+                response = fetch(source, listing["url"], accept)
+                parser = {"rss": rss_stories, "sitemap": sitemap_stories, "html": html_stories}[kind]
+                iterator = parser(source, response)
             for item in iterator:
                 old = combined.get(item.url)
                 if old is None or (not old.body and item.body) or (not old.summary and item.summary):
@@ -362,6 +413,8 @@ def inspect_article(source, story):
         return None, prefiltered
     if any(STANDALONE_DISCLOSURE.search(line) for line in story.body.splitlines()[:8]):
         return None, "sponsored"
+    if source["id"] == "c14" and story.origin == "c14-social":
+        return (story, "") if story.body else (None, "body-unavailable")
     urls = [story.url]
     if source["id"] == "n12" and urlsplit(story.url).hostname == "www.mako.co.il":
         urls.append(story.url.replace("https://www.mako.co.il/", "https://mobile.mako.co.il/", 1))
