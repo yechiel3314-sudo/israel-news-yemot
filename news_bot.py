@@ -515,15 +515,19 @@ def check_yemot_routes(settings, yemot):
     return bool(results) and all(results)
 
 
+def recent_upload_counts(state, now):
+    return Counter(item["source"] for item in state["sent"]
+                   if item.get("outcome") in ("confirmed", "dry-run", "attempted", "unconfirmed")
+                   and now - item["sent_at"] < DAY)
+
+
 def choose_next_item(settings, state, now):
     if state.get("tts_resume_at", 0) > now:
         return None, False
     if state["in_flight"] is not None:
         return copy.deepcopy(state["in_flight"]), bool(state["in_flight"].get("is_retry", False))
 
-    counted = Counter(item["source"] for item in state["sent"]
-                      if item.get("outcome") in ("confirmed", "dry-run", "attempted", "unconfirmed")
-                      and now - item["sent_at"] < DAY)
+    counted = recent_upload_counts(state, now)
     if sum(counted.values()) >= settings["max_uploads_24h"]:
         return None, False
     queue, retries = state["queue"], state["retry_queue"]
@@ -607,18 +611,24 @@ class SpeechPrefetch:
             self.pending = self.key(next_item), self.executor.submit(self.render, next_item)
 
 
-def publish_step(settings, state, state_path, yemot, prefetch=None):
+def publish_step(settings, state, state_path, yemot, prefetch=None, *, startup_item=None):
+    startup = startup_item is not None
     with STATE_LOCK:
-        item, is_retry = choose_next_item(settings, state, time.time())
-        if item is None:
-            return False
-        save_state(state_path, state)
+        if startup:
+            item, is_retry = dict(startup_item), False
+        else:
+            item, is_retry = choose_next_item(settings, state, time.time())
+            if item is None:
+                return False
+            save_state(state_path, state)
         waiting = len(state["queue"])
 
     source = next((s for s in settings["sources"] if s["id"] == item["source"]), None)
     title = item["title"][:100]
     if source is None:
         LOG.warning("Discarded queued article from removed source [%s]", item["source"])
+        if startup:
+            return "removed-source"
         with STATE_LOCK:
             state["in_flight"] = None
             save_state(state_path, state)
@@ -672,6 +682,7 @@ def publish_step(settings, state, state_path, yemot, prefetch=None):
     except Exception as exc:
         attempts = item.get("attempts", 0) + 1
         delay = min(600, 30 * 2 ** min(attempts - 1, 5))
+        queued_for_retry = True
         with STATE_LOCK:
             now = time.time()
             if isinstance(exc, TTSRateLimited):
@@ -685,26 +696,103 @@ def publish_step(settings, state, state_path, yemot, prefetch=None):
                 delay = max(delay, pause)
                 LOG.warning("Google gTTS returned HTTP 429. Pausing speech for %ss across all sources.", pause)
             item.update(attempts=attempts, retry_after=now + delay, is_retry=False)
-            state["retry_queue"].append(item)
-            state["in_flight"] = None
+            if startup:
+                pending = state["queue"] + state["retry_queue"]
+                if state["in_flight"]:
+                    pending.append(state["in_flight"])
+                queued_for_retry = now - item["published"] <= settings["max_story_age_minutes"] * 60
+                if queued_for_retry and not any(similar(item, other) for other in pending):
+                    state["retry_queue"].append(item)
+            else:
+                state["retry_queue"].append(item)
+                state["in_flight"] = None
             save_state(state_path, state)
-        LOG.error("❌ Processing failed [%s] (attempt %s); saved for retry in %ss. The main queue will continue. %s | %s",
-                  name, attempts, delay, title, safe_error(exc))
+        outcome = "retry-pending" if queued_for_retry else "processing-failed"
+        retry_note = f"retry delay {delay:.0f}s" if queued_for_retry else "older startup article"
+        LOG.error("❌ Processing failed [%s] (attempt %s) | %s | %s | %s",
+                  name, attempts, retry_note, title, safe_error(exc))
     else:
         with STATE_LOCK:
             if outcome:
                 state["sent"].append(dict(item, sent_at=time.time(), outcome=outcome))
                 state.pop("tts_resume_at", None)
                 state.pop("tts_rate_limit_count", None)
-            state["in_flight"] = None
-            state["processed_since_retry"] = 0 if is_retry else state["processed_since_retry"] + 1
+            if startup and outcome:
+                for queue_name in ("queue", "retry_queue"):
+                    state[queue_name][:] = [other for other in state[queue_name] if not similar(item, other)]
+                if state["in_flight"] and similar(item, state["in_flight"]):
+                    state["in_flight"] = None
+            if not startup:
+                state["in_flight"] = None
+                state["processed_since_retry"] = 0 if is_retry else state["processed_since_retry"] + 1
             save_state(state_path, state)
         if is_retry and outcome:
             LOG.info("✅ Retry succeeded: [%s] | %s", name, title)
     finally:
         with STATUS_LOCK:
             STATUS["active"] = None
-    return True
+    return (outcome or "skipped") if startup else True
+
+
+def publish_startup_round(settings, state, state_path, yemot):
+    if not settings["startup_latest_per_source"]:
+        return
+    sources = sorted(settings["sources"], key=lambda source: int(source["extension"]))
+    startup_settings = dict(settings, max_story_age_minutes=float("inf"))
+    with STATUS_LOCK:
+        STATUS["startup_round"] = {
+            "finished": False,
+            "sources": {source["id"]: {"status": "waiting", "path": source_route(source)} for source in sources},
+        }
+    LOG.info("Startup round: one article per source before regular scanning")
+    for source in sources:
+        name = source["id"]
+        path = source_route(source)
+        now = time.time()
+        with STATUS_LOCK:
+            STATUS["startup_round"]["sources"][name]["status"] = "checking"
+        LOG.info("Startup round [%s] -> %s | checking latest playable article", name, path)
+        counts = recent_upload_counts(state, now)
+        result = {"status": "no-playable-article"}
+        if state.get("tts_resume_at", 0) > now:
+            result["status"] = "tts-paused"
+        elif sum(counts.values()) >= settings["max_uploads_24h"] or counts[name] >= settings["max_per_source_24h"]:
+            result["status"] = "daily-limit"
+        else:
+            try:
+                _, items, checked, error, reasons, listing = scan_source(source, startup_settings, set(), False, now)
+                if name == "n12" and len(source["listings"]) > 1 and (
+                    not items or now - items[0]["published"] > settings["max_story_age_minutes"] * 60
+                ):
+                    secondary = dict(source, listings=source["listings"][1:])
+                    _, alternate, extra_checked, extra_error, extra_reasons, extra_listing = scan_source(
+                        secondary, startup_settings, set(), False, now,
+                    )
+                    if alternate and (not items or alternate[0]["published"] > items[0]["published"]):
+                        items, error, reasons, listing = alternate, extra_error, extra_reasons, extra_listing
+                    checked.extend(extra_checked)
+                if error:
+                    result.update(status="source-unavailable", error=error)
+                elif items:
+                    item = items[0]
+                    age_minutes = max(0, int((now - item["published"]) / 60))
+                    LOG.info("Startup round [%s] | article age %sm | %s", name, age_minutes, item["title"][:100])
+                    result.update(age_minutes=age_minutes, status=publish_step(settings, state, state_path, yemot, startup_item=item))
+                    if result["status"] in ("confirmed", "dry-run", "retry-pending"):
+                        if name not in state["initialized"]:
+                            state["initialized"].append(name)
+                        state["seen"].update(dict.fromkeys(checked, time.time()))
+                        save_state(state_path, state)
+                else:
+                    result.update(listing=listing, filtered=reasons)
+            except Exception as exc:
+                result.update(status="error", error=safe_error(exc))
+        with STATUS_LOCK:
+            STATUS["startup_round"]["sources"][name].update(result)
+        LOG.info("Startup round [%s] -> %s | %s", name, path, result)
+    with STATUS_LOCK:
+        STATUS["startup_round"]["finished"] = True
+    LOG.info("Startup round finished; starting regular scanning")
 
 
 def scanner_loop(settings, state, state_path):
@@ -749,10 +837,13 @@ def worker(settings, yemot):
     LOG.info("State file: %s", state_path)
     LOG.info("Successfully loaded %s feed sources: %s", len(settings["sources"]),
              ", ".join(source["id"] for source in settings["sources"]))
-    with STATUS_LOCK:
-        STATUS["mode"] = "dry-run" if DRY_RUN else "running"
     if not DRY_RUN:
         Thread(target=check_yemot_routes, args=(settings, yemot), daemon=True, name="yemot-route-check").start()
+    with STATUS_LOCK:
+        STATUS["mode"] = "startup-round"
+    publish_startup_round(settings, state, state_path, yemot)
+    with STATUS_LOCK:
+        STATUS["mode"] = "dry-run" if DRY_RUN else "running"
     Thread(target=scanner_loop, args=(settings, state, state_path), daemon=True, name="news-scanner").start()
     prefetch = SpeechPrefetch()
     while True:
