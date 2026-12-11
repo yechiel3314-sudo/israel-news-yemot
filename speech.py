@@ -1,6 +1,7 @@
 """Hebrew text normalization and Yemot-compatible speech rendering."""
 from array import array
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
@@ -10,7 +11,7 @@ import os
 import re
 import subprocess
 import sys
-from threading import Event, Thread
+from threading import BoundedSemaphore, Event, Lock, Thread
 import time
 import unicodedata
 import wave
@@ -369,7 +370,10 @@ def ensure_silence_file(silence_path, duration=LINE_PAUSE_SECONDS):
         raise RuntimeError("FFmpeg timed out while creating silence file") from exc
 
 TTS_REQUEST_GAP_SECONDS = 0.6
-_last_tts_request_at = 0.0
+_tts_request_slots = BoundedSemaphore(2)
+_tts_timing_lock = Lock()
+_next_tts_request_at = 0.0
+_tts_resume_at = 0.0
 
 
 class TTSRateLimited(RuntimeError):
@@ -390,36 +394,58 @@ def _tts_retry_after(response):
     return 0
 
 
+def _wait_for_tts_turn():
+    global _next_tts_request_at
+    while True:
+        with _tts_timing_lock:
+            now = time.monotonic()
+            if _tts_resume_at > now:
+                raise TTSRateLimited(int(_tts_resume_at - now) + 1)
+            delay = _next_tts_request_at - now
+            if delay <= 0:
+                _next_tts_request_at = now + TTS_REQUEST_GAP_SECONDS
+                return
+        time.sleep(delay)
+
+
 @lru_cache(maxsize=96)
 def _fetch_speech_mp3(text):
-    global _last_tts_request_at
+    global _tts_resume_at
     tts = gTTS(text=text, lang="iw", timeout=(10, 60))
-    stream = iter(tts.stream())
     audio = bytearray()
-    while True:
-        remaining = _last_tts_request_at + TTS_REQUEST_GAP_SECONDS - time.monotonic()
-        if remaining > 0:
-            time.sleep(remaining)
-        try:
-            chunk = next(stream)
-        except StopIteration:
-            break
-        except gTTSError as exc:
-            _last_tts_request_at = time.monotonic()
-            response = exc.rsp
-            if response is not None and response.status_code == 429:
-                raise TTSRateLimited(_tts_retry_after(response)) from exc
-            if response is not None:
-                raise RuntimeError(f"Google gTTS returned HTTP {response.status_code}") from None
-            raise RuntimeError("Google gTTS request failed without an HTTP response") from None
-        _last_tts_request_at = time.monotonic()
-        audio.extend(chunk)
+    with closing(tts.stream()) as stream:
+        for _ in tts.get_bodies():
+            with _tts_request_slots:
+                _wait_for_tts_turn()
+                try:
+                    audio.extend(next(stream))
+                except StopIteration:
+                    raise RuntimeError("Google gTTS returned incomplete audio") from None
+                except gTTSError as exc:
+                    response = exc.rsp
+                    if response is not None and response.status_code == 429:
+                        retry_after = _tts_retry_after(response)
+                        with _tts_timing_lock:
+                            _tts_resume_at = max(_tts_resume_at, time.monotonic() + max(300, retry_after))
+                        raise TTSRateLimited(retry_after) from exc
+                    if response is not None:
+                        raise RuntimeError(f"Google gTTS returned HTTP {response.status_code}") from None
+                    raise RuntimeError("Google gTTS request failed without an HTTP response") from None
     if not audio:
         raise RuntimeError("Google gTTS returned no audio data")
     return bytes(audio)
 
 
-def generate_structured_audio(text, output_file, workdir):
+def _render_segments(chunks, parallel):
+    if not parallel or len(chunks) < 2:
+        yield from map(_fetch_speech_mp3, chunks)
+        return
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="news13-tts") as pool:
+        for start in range(0, len(chunks), 2):
+            yield from pool.map(_fetch_speech_mp3, chunks[start:start + 2])
+
+
+def generate_structured_audio(text, output_file, workdir, *, parallel=False):
     chunks = list(pack_speech_segments(clean_for_tts(text)))
     if not chunks:
         logger.warning("  -> No readable text (Hebrew/English) found after cleaning. Skipping.")
@@ -433,12 +459,11 @@ def generate_structured_audio(text, output_file, workdir):
     try:
         with log_while_waiting(f"Google TTS synthesis ({total} segments)"):
             last_progress = time.monotonic()
-            for number, chunk in enumerate(chunks, start=1):
+            for number, audio in enumerate(_render_segments(chunks, parallel), start=1):
                 if number == 1 or time.monotonic() - last_progress >= PROGRESS_INTERVAL_SECONDS:
-                    logger.info("Google TTS: requesting segment %d/%d", number, total)
+                    logger.info("Google TTS: received segment %d/%d", number, total)
                     last_progress = time.monotonic()
                 seg_file = os.path.join(workdir, f"segment_{number}.mp3")
-                audio = _fetch_speech_mp3(chunk)
                 temp_files.append(seg_file)
                 with open(seg_file, "wb") as handle:
                     handle.write(audio)
