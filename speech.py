@@ -19,6 +19,7 @@ from gtts.tts import gTTSError
 logger = logging.getLogger(__name__)
 SPEECH_SPEED = 1.3529
 LINE_PAUSE_SECONDS = 0.35
+TTS_CLAUSE_SPLIT_CHARS = 200
 
 CORE_ACRONYMS = {
     'רה"מ': "ראש הממשלה", 'רמטכ"ל': "ראש המטה הכללי", 'שב"כ': "שירות הביטחון הכללי",
@@ -33,6 +34,18 @@ CORE_ACRONYMS = {
 
 HEBREW_LETTERS = "א-ת"
 HEBREW_MARKS = "\u05b0-\u05bd\u05bf\u05c1\u05c2\u05c4\u05c5\u05c7"
+HEBREW_LETTER_NAMES = dict(zip(
+    "אבגדהוזחטיכלמנסעפצקרשת",
+    ("אָלֶף", "בֵּית", "גִּימֶל", "דָּלֶת", "הֵא", "וָו", "זַיִן", "חֵית", "טֵית", "יוֹד",
+     "כַּף", "לָמֶד", "מֵם", "נוּן", "סָמֶךְ", "עַיִן", "פֵּא", "צָדִי", "קוֹף", "רֵישׁ",
+     "שִׁין", "תָּו"),
+))
+FINAL_HEBREW_LETTERS = str.maketrans("ךםןףץ", "כמנפצ")
+ENGLISH_LETTER_NAMES = dict(zip(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    ("אֵיי", "בי", "סי", "די", "אִי", "אֶף", "ג׳י", "אייץ׳", "אַיי", "ג׳יי", "קיי", "אֶל",
+     "אֶם", "אֶן", "או", "פי", "קיו", "אר", "אס", "טי", "יו", "וי", "דאבל יו", "אקס", "וואי", "זד"),
+))
 HORIZONTAL_SPACE = r"[^\S\r\n]"
 SPEECH_PUNCTUATION = str.maketrans({
     "׳": "'", "’": "'", "‘": "'", "ʼ": "'", "`": "'", "＇": "'",
@@ -67,7 +80,7 @@ _YEAR = r"[0-9]{4}"
 _SPACE = HORIZONTAL_SPACE + "*"
 _GAP = HORIZONTAL_SPACE + "+"
 _DATE_PREFIX = rf"(?<!\w)(?<![0-9][./-])(?:(?P<prefix>ו?[בלמכש]|[וה]){_SPACE}(?:[-־]{_SPACE})?)?"
-_DATE_END = r"(?!\w|[./-][^\S\r\n]*[0-9])"
+_DATE_END = rf"(?!\w|[./-]{_SPACE}[0-9])"
 _DATE_CUE = re.compile(r"(?:^|\W)(?:בתאריך|לתאריך|מתאריך|התאריך|תאריך|ביום|מיום|עד יום)[ \t]*:?[ \t]*$")
 _EVENT_CUE = re.compile(r"(?:^|\W)(?:ייערך|תיערך|יתקיים|תתקיים|ייערכו|יתקיימו|נקבע|נקבעה|נקבעו)[ \t]+$")
 _NUMERIC_DATE = re.compile(
@@ -75,7 +88,7 @@ _NUMERIC_DATE = re.compile(
     rf"(?P<iso_year>{_YEAR})(?P<iso_separator>[-/])(?P<iso_month>{_DAY})(?P=iso_separator)(?P<iso_day>{_DAY})"
     rf"|(?P<day>{_DAY}){_SPACE}(?P<separator>[./-]){_SPACE}(?P<month>{_DAY})"
     rf"(?:{_SPACE}(?P=separator){_SPACE}(?P<year>{_YEAR}|[0-9]{{2}}))?"
-    rf"){_DATE_END}"
+    rf"){_DATE_END}(?!{_SPACE}%)"
 )
 _HEBREW_MONTH_PATTERN = "|".join(HEBREW_MONTH_NUMBERS)
 _ENGLISH_MONTH_PATTERN = "|".join(sorted(ENGLISH_MONTH_NUMBERS, key=len, reverse=True))
@@ -93,9 +106,12 @@ _NAMED_DATE = re.compile(
 
 _ACRONYM = re.compile(
     rf"(?<!\w)(?:(?P<prefix>[ובכלמשה]{{1,3}})[-־])?(?P<token>"
-    rf"[{HEBREW_LETTERS}]+[\"][{HEBREW_LETTERS}]+"
+    rf'[{HEBREW_LETTERS}]+["][{HEBREW_LETTERS}]+'
     rf"|[{HEBREW_LETTERS}]+'|י[-־]ם|[A-Z]{{2,5}})(?!\w)"
 )
+_TWO_HEBREW_INITIALS = re.compile(rf'([{HEBREW_LETTERS}])"([{HEBREW_LETTERS}])')
+_PERCENT_NUMBER = r"[0-9]+(?:,[0-9]{3}(?![0-9]))*(?:[.,][0-9]+)?"
+_PERCENT = re.compile(rf"(?P<before>{_PERCENT_NUMBER}){_SPACE}%|%(?P<after>{_PERCENT_NUMBER})?")
 _STANDALONE_PREFIX = re.compile(
     rf"(?<![\w'{HEBREW_MARKS}])"
     rf"(?:[ובכלמשה][{HEBREW_MARKS}]*(?:{_GAP}[-־]?{_SPACE}|[-־]{_SPACE}))+"
@@ -119,6 +135,16 @@ def expand_acronyms(text):
                 spoken = CORE_ACRONYMS.get(token[index:])
                 if spoken is not None:
                     return prefix + spoken
+
+        prefix = match["prefix"] or ""
+        initials = _TWO_HEBREW_INITIALS.fullmatch(token)
+        if initials:
+            letters = "".join(initials.groups()).translate(FINAL_HEBREW_LETTERS)
+            spoken = " ".join(HEBREW_LETTER_NAMES[letter] for letter in letters)
+            return prefix + spoken
+        if len(token) == 2 and all(letter in ENGLISH_LETTER_NAMES for letter in token):
+            spoken = " ".join(ENGLISH_LETTER_NAMES[letter] for letter in token)
+            return prefix + spoken
         return match[0]
 
     return _ACRONYM.sub(replace_token, text)
@@ -133,6 +159,27 @@ def _spoken_number_below_hundred(number, masculine):
         return f"{unit} {'עשר' if masculine else 'עשרה'}"
     tens, unit = divmod(number, 10)
     return TENS[tens] + (f" ו{units[unit]}" if unit else "")
+
+
+def _replace_percent(match):
+    number = match["before"] or match["after"]
+    separator = " " if re.match(r"\w", match.string[match.end():match.end() + 1]) else ""
+    if not number:
+        return " אחוז" + separator
+    unit = "אחוז"
+    if len(number) <= 2 and number.isdigit():
+        if len(number) == 2:
+            unit = "אחוזים"
+        value = int(number)
+        if value == 0:
+            number = "אפס"
+        elif value == 2 and unit == "אחוז":
+            number = "שני"
+        else:
+            number = _spoken_number_below_hundred(value, masculine=True)
+    if match["after"]:
+        number = " " + number
+    return f"{number} {unit}{separator}"
 
 
 def _spoken_year(year):
@@ -207,42 +254,29 @@ def clean_for_tts(text):
     text = _NUMERIC_DATE.sub(_replace_numeric_date, text)
     text = _NAMED_DATE.sub(_replace_named_date, text)
     text = expand_acronyms(text)
+    text = _PERCENT.sub(_replace_percent, text.replace("％", "%"))
+    text = text.replace("#", " סולמית ")
     text = _STANDALONE_PREFIX.sub(lambda match: re.sub(r"[\s־-]+", "", match[0]), text)
     text = re.sub(rf'(?<=[{HEBREW_LETTERS}{HEBREW_MARKS}])"(?=[{HEBREW_LETTERS}])', "", text)
     text = text.replace("'", "")
     text = re.sub(r"(?<![0-9])[/-]|[/-](?![0-9])", " ", text)
-    text = re.sub(rf"[^\u05d0-\u05ea{HEBREW_MARKS}a-zA-Z0-9\s.,?!:;/\-]", " ", text)
+    text = re.sub(rf"[^\u05d0-\u05ea{HEBREW_MARKS}׳a-zA-Z0-9\s.,?!:;/\-]", " ", text)
     text = re.sub(r" *[\r\n]+[ \r\n\t]*", "\n", text)
     text = re.sub(HORIZONTAL_SPACE + "+", " ", text)
     return text.strip()
 
 
 def split_text_by_punctuation(text):
-    sentences = re.split(r'(?<=[.!?:\n])\s+', text)
-    final_chunks = []
-    for sent in sentences:
-        sent = sent.strip()
-        if not sent: continue
-        if len(sent) > 200:
-            clauses = re.split(r'(?<=[,;])\s+', sent)
-            for cl in clauses:
-                cl = cl.strip()
-                if not cl: continue
-                if len(cl) > 200:
-                    words = cl.split()
-                    buf = ""
-                    for w in words:
-                        if len(buf) + len(w) + 1 <= 150:
-                            buf += " " + w if buf else w
-                        else:
-                            final_chunks.append(buf + ".")
-                            buf = w
-                    if buf: final_chunks.append(buf + ".")
-                else:
-                    final_chunks.append(cl)
+    chunks = []
+    for sentence in re.split(r"\n+|(?<=[.!?:])\s+", text):
+        sentence = sentence.strip()
+        # gTTS splits long clauses into requests internally without a sentence pause.
+        if len(sentence) > TTS_CLAUSE_SPLIT_CHARS:
+            clauses = re.split(r"(?<=[,;])\s+", sentence)
         else:
-            final_chunks.append(sent)
-    return final_chunks
+            clauses = [sentence]
+        chunks.extend(clause for clause in clauses if re.search(r"[א-תa-zA-Z0-9]", clause))
+    return chunks
 
 def soften_phone_audio(output_file):
     with wave.open(output_file, "rb") as source:
@@ -346,23 +380,10 @@ def _fetch_speech_mp3(text):
 
 
 def generate_structured_audio(text, output_file, workdir):
-    text = clean_for_tts(text)
-    if not text: return False
-    
-    # === התיקון: בדיקה שיש טקסט קריא (עברית או אנגלית) ===
-    if not re.search(r'[א-תa-zA-Z]', text):
+    chunks = split_text_by_punctuation(clean_for_tts(text))
+    if not chunks:
         logger.warning("  -> No readable text (Hebrew/English) found after cleaning. Skipping.")
         return False
-    
-    chunks = split_text_by_punctuation(text)
-    if not chunks: return False
-
-    # בדיקה נוספת: לוודא שיש לפחות צ'אנק אחד עם תוכן ממשי
-    valid_chunks = [c for c in chunks if re.search(r'[א-תa-zA-Z]', c)]
-    if not valid_chunks:
-        logger.warning("  -> All text chunks are invalid. Skipping.")
-        return False
-    chunks = valid_chunks
 
     temp_files = []
     concat_entries = []
@@ -370,14 +391,12 @@ def generate_structured_audio(text, output_file, workdir):
     ensure_silence_file(silence_file, LINE_PAUSE_SECONDS)
 
     try:
-        seg_idx = 0
         for i, chunk in enumerate(chunks):
-            if not chunk.strip(): continue
-            seg_file = os.path.join(workdir, f"segment_{seg_idx}.mp3")
-            seg_idx += 1
-            with open(seg_file, "wb") as audio:
-                audio.write(_fetch_speech_mp3(chunk))
+            seg_file = os.path.join(workdir, f"segment_{i}.mp3")
+            audio = _fetch_speech_mp3(chunk)
             temp_files.append(seg_file)
+            with open(seg_file, "wb") as handle:
+                handle.write(audio)
             concat_entries.append(seg_file)
             if i < len(chunks) - 1:
                 concat_entries.append(silence_file)
