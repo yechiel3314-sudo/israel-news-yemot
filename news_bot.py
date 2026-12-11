@@ -546,7 +546,68 @@ def choose_next_item(settings, state, now):
     return copy.deepcopy(chosen), is_retry
 
 
-def publish_step(settings, state, state_path, yemot):
+def render_news_audio(item, file, folder):
+    arguments = (item["body"], str(file), folder)
+    if item["source"] == "news13":
+        generated = generate_structured_audio(*arguments, parallel=True)
+    else:
+        generated = generate_structured_audio(*arguments)
+    if not generated or not file.is_file():
+        raise RuntimeError("Audio generation failed")
+
+
+class SpeechPrefetch:
+    def __init__(self):
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="speech-prefetch")
+        self.pending = None
+
+    @staticmethod
+    def key(item):
+        return item["source"], item["url"], item.get("body")
+
+    @staticmethod
+    def render(item):
+        with tempfile.TemporaryDirectory(prefix="israel-news-prefetch-") as folder:
+            file = Path(folder) / "news.wav"
+            render_news_audio(item, file, folder)
+            return file.read_bytes()
+
+    def take(self, item):
+        if self.pending and self.pending[0] == self.key(item):
+            future = self.pending[1]
+            self.pending = None
+            return future
+        return None
+
+    def discard(self):
+        if self.pending:
+            self.pending[1].cancel()
+            self.pending = None
+
+    def prepare_next(self, settings, state, current):
+        with STATE_LOCK:
+            now = time.time()
+            prospective = dict(
+                state, in_flight=None,
+                queue=[dict(item) for item in state["queue"]],
+                retry_queue=[dict(item) for item in state["retry_queue"]],
+                sent=state["sent"] + [dict(source=current["source"], sent_at=now, outcome="attempted")],
+                processed_since_retry=0 if current.get("is_retry") else state["processed_since_retry"] + 1,
+            )
+            next_item, _ = choose_next_item(settings, prospective, now)
+        if self.pending:
+            key, future = self.pending
+            if next_item and key == self.key(next_item):
+                return
+            if not future.done() and not future.cancel():
+                return
+            self.pending = None
+        if next_item and next_item.get("body"):
+            LOG.info("Preparing next article in parallel [%s]", next_item["source"])
+            self.pending = self.key(next_item), self.executor.submit(self.render, next_item)
+
+
+def publish_step(settings, state, state_path, yemot, prefetch=None):
     with STATE_LOCK:
         item, is_retry = choose_next_item(settings, state, time.time())
         if item is None:
@@ -571,6 +632,9 @@ def publish_step(settings, state, state_path, yemot):
     LOG.info("Processing [%s] -> %s | queue waiting: %s | %s%s", name, path, waiting, title, retry_note)
     outcome = None
     try:
+        prepared = prefetch.take(item) if prefetch else None
+        if prefetch:
+            prefetch.prepare_next(settings, state, item)
         body = item.get("body")
         if not body:
             # Existing persisted items may contain only the old excerpt.
@@ -588,8 +652,11 @@ def publish_step(settings, state, state_path, yemot):
             LOG.info("  Article body: [%s] (%s chars)", name, len(body))
             with tempfile.TemporaryDirectory(prefix="israel-news-", ignore_cleanup_errors=True) as folder:
                 file = Path(folder) / "news.wav"
-                if not generate_structured_audio(body, str(file), folder) or not file.is_file():
-                    raise RuntimeError("Audio generation failed")
+                if prepared is None:
+                    render_news_audio(item, file, folder)
+                else:
+                    LOG.info("Using audio prepared in parallel [%s]", name)
+                    file.write_bytes(prepared.result())
                 LOG.info("  Audio ready: [%s] (%.1fs since start)", name, time.monotonic() - started)
                 if DRY_RUN:
                     outcome = "dry-run"
@@ -608,9 +675,13 @@ def publish_step(settings, state, state_path, yemot):
         with STATE_LOCK:
             now = time.time()
             if isinstance(exc, TTSRateLimited):
-                consecutive = state.get("tts_rate_limit_count", 0) + 1
-                pause = max(exc.retry_after, min(1800, 300 * 2 ** min(consecutive - 1, 3)))
-                state.update(tts_resume_at=now + pause, tts_rate_limit_count=consecutive)
+                if prefetch:
+                    prefetch.discard()
+                pause = state.get("tts_resume_at", 0) - now
+                if pause <= 0:
+                    consecutive = state.get("tts_rate_limit_count", 0) + 1
+                    pause = max(exc.retry_after, min(1800, 300 * 2 ** min(consecutive - 1, 3)))
+                    state.update(tts_resume_at=now + pause, tts_rate_limit_count=consecutive)
                 delay = max(delay, pause)
                 LOG.warning("Google gTTS returned HTTP 429. Pausing speech for %ss across all sources.", pause)
             item.update(attempts=attempts, retry_after=now + delay, is_retry=False)
@@ -683,9 +754,10 @@ def worker(settings, yemot):
     if not DRY_RUN:
         Thread(target=check_yemot_routes, args=(settings, yemot), daemon=True, name="yemot-route-check").start()
     Thread(target=scanner_loop, args=(settings, state, state_path), daemon=True, name="news-scanner").start()
+    prefetch = SpeechPrefetch()
     while True:
         try:
-            worked = publish_step(settings, state, state_path, yemot)
+            worked = publish_step(settings, state, state_path, yemot, prefetch)
             with STATE_LOCK, STATUS_LOCK:
                 now = time.time()
                 STATUS.update(queued=len(state["queue"]), retry_pending=len(state["retry_queue"]),
