@@ -1,5 +1,6 @@
 """Hebrew text normalization and Yemot-compatible speech rendering."""
 from array import array
+from contextlib import contextmanager
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
@@ -9,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+from threading import Event, Thread
 import time
 import unicodedata
 import wave
@@ -20,6 +22,27 @@ logger = logging.getLogger(__name__)
 SPEECH_SPEED = 1.3529
 LINE_PAUSE_SECONDS = 0.35
 TTS_CLAUSE_SPLIT_CHARS = 200
+TTS_PACKED_SEGMENT_CHARS = 96
+PROGRESS_INTERVAL_SECONDS = 10
+
+
+@contextmanager
+def log_while_waiting(stage):
+    started = time.monotonic()
+    finished = Event()
+
+    def report_progress():
+        while not finished.wait(PROGRESS_INTERVAL_SECONDS):
+            logger.info("%s: still working (%.0fs elapsed)", stage, time.monotonic() - started)
+
+    logger.info("%s: started", stage)
+    reporter = Thread(target=report_progress, daemon=True, name="progress-logger")
+    reporter.start()
+    try:
+        yield
+    finally:
+        finished.set()
+        reporter.join()
 
 CORE_ACRONYMS = {
     'רה"מ': "ראש הממשלה", 'רמטכ"ל': "ראש המטה הכללי", 'שב"כ': "שירות הביטחון הכללי",
@@ -278,6 +301,21 @@ def split_text_by_punctuation(text):
         chunks.extend(clause for clause in clauses if re.search(r"[א-תa-zA-Z0-9]", clause))
     return chunks
 
+
+def pack_speech_segments(text):
+    """Reduce short requests while retaining punctuation and paragraph breaks."""
+    for paragraph in text.splitlines():
+        pending = ""
+        for chunk in split_text_by_punctuation(paragraph):
+            if pending and len(pending) + 1 + len(chunk) <= TTS_PACKED_SEGMENT_CHARS:
+                pending += " " + chunk
+                continue
+            if pending:
+                yield pending
+            pending = chunk
+        if pending:
+            yield pending
+
 def soften_phone_audio(output_file):
     with wave.open(output_file, "rb") as source:
         params = source.getparams()
@@ -371,7 +409,9 @@ def _fetch_speech_mp3(text):
             response = exc.rsp
             if response is not None and response.status_code == 429:
                 raise TTSRateLimited(_tts_retry_after(response)) from exc
-            raise
+            if response is not None:
+                raise RuntimeError(f"Google gTTS returned HTTP {response.status_code}") from None
+            raise RuntimeError("Google gTTS request failed without an HTTP response") from None
         _last_tts_request_at = time.monotonic()
         audio.extend(chunk)
     if not audio:
@@ -380,7 +420,7 @@ def _fetch_speech_mp3(text):
 
 
 def generate_structured_audio(text, output_file, workdir):
-    chunks = split_text_by_punctuation(clean_for_tts(text))
+    chunks = list(pack_speech_segments(clean_for_tts(text)))
     if not chunks:
         logger.warning("  -> No readable text (Hebrew/English) found after cleaning. Skipping.")
         return False
@@ -388,18 +428,24 @@ def generate_structured_audio(text, output_file, workdir):
     temp_files = []
     concat_entries = []
     silence_file = os.path.join(workdir, "line_silence.mp3")
-    ensure_silence_file(silence_file, LINE_PAUSE_SECONDS)
+    total = len(chunks)
 
     try:
-        for i, chunk in enumerate(chunks):
-            seg_file = os.path.join(workdir, f"segment_{i}.mp3")
-            audio = _fetch_speech_mp3(chunk)
-            temp_files.append(seg_file)
-            with open(seg_file, "wb") as handle:
-                handle.write(audio)
-            concat_entries.append(seg_file)
-            if i < len(chunks) - 1:
-                concat_entries.append(silence_file)
+        with log_while_waiting(f"Google TTS synthesis ({total} segments)"):
+            last_progress = time.monotonic()
+            for number, chunk in enumerate(chunks, start=1):
+                if number == 1 or time.monotonic() - last_progress >= PROGRESS_INTERVAL_SECONDS:
+                    logger.info("Google TTS: requesting segment %d/%d", number, total)
+                    last_progress = time.monotonic()
+                seg_file = os.path.join(workdir, f"segment_{number}.mp3")
+                audio = _fetch_speech_mp3(chunk)
+                temp_files.append(seg_file)
+                with open(seg_file, "wb") as handle:
+                    handle.write(audio)
+                concat_entries.append(seg_file)
+                if number < total:
+                    concat_entries.append(silence_file)
+            logger.info("Google TTS: completed %d/%d segments", total, total)
 
         list_file = os.path.join(workdir, "concat.txt")
         temp_files.append(list_file)
@@ -408,21 +454,31 @@ def generate_structured_audio(text, output_file, workdir):
                 abs_path = os.path.abspath(entry).replace("'", "'\\''")
                 f.write(f"file '{abs_path}'\n")
 
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_file,
-                "-filter:a", ("afade=t=in:st=0:d=0.03,apad=pad_dur=0.15,aresample=8000,aformat=sample_fmts=s16,"
-                             "highpass=f=200:p=2,equalizer=f=265:t=q:w=1:g=-4,aformat=sample_fmts=s16,"
-                             "afftdn=nr=4:nf=-54:tn=0:gs=5,equalizer=f=320:t=q:w=1.4:g=-1.3,"
-                             "aformat=sample_fmts=s16,atrim=start_sample=200,asetpts=PTS-STARTPTS,"
-                             f"apad=pad_len=200,atempo={SPEECH_SPEED},aformat=sample_fmts=s16,"
-                             "highpass=f=240:p=2,lowpass=f=3450:p=2,"
-                             "agate=threshold=0.0025:ratio=1.8:attack=2:release=90:range=0.35"),
-                "-ar", "8000", "-ac", "1", "-vn", "-c:a", "pcm_s16le", output_file,
-            ],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180,
-        )
-        soften_phone_audio(output_file)
+        ffmpeg_command = [
+            "ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", list_file,
+            "-filter:a", ("afade=t=in:st=0:d=0.03,apad=pad_dur=0.15,aresample=8000,aformat=sample_fmts=s16,"
+                         "highpass=f=200:p=2,equalizer=f=265:t=q:w=1:g=-4,aformat=sample_fmts=s16,"
+                         "afftdn=nr=4:nf=-54:tn=0:gs=5,equalizer=f=320:t=q:w=1.4:g=-1.3,"
+                         "aformat=sample_fmts=s16,atrim=start_sample=200,asetpts=PTS-STARTPTS,"
+                         f"apad=pad_len=200,atempo={SPEECH_SPEED},aformat=sample_fmts=s16,"
+                         "highpass=f=240:p=2,lowpass=f=3450:p=2,"
+                         "agate=threshold=0.0025:ratio=1.8:attack=2:release=90:range=0.35"),
+            "-ar", "8000", "-ac", "1", "-vn", "-c:a", "pcm_s16le", output_file,
+        ]
+        with log_while_waiting("FFmpeg WAV encoding"):
+            if total > 1:
+                ensure_silence_file(silence_file, LINE_PAUSE_SECONDS)
+            try:
+                subprocess.run(
+                    ffmpeg_command, check=True, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE, text=True, timeout=180,
+                )
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("FFmpeg WAV encoding timed out after 180s") from None
+            except subprocess.CalledProcessError as exc:
+                details = (exc.stderr or "").strip()[-400:]
+                raise RuntimeError(f"FFmpeg WAV encoding failed (exit {exc.returncode}): {details}") from None
+            soften_phone_audio(output_file)
         return os.path.exists(output_file) and os.path.getsize(output_file) > 0
     finally:
         for tf in temp_files:
