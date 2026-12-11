@@ -1,7 +1,7 @@
 {
   "yemot_root": "3/1",
   "poll_seconds": 30,
-  "max_queue_size": 10,
+  "max_queue_size": 12,
   "max_uploads_24h": 18,
   "max_per_source_24h": 5,
   "max_story_age_minutes": 150,
