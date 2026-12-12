@@ -547,12 +547,18 @@ def choose_next_item(settings, state, now):
     next_index = next((idx for idx, item in enumerate(queue) if not cap or counted[item["source"]] < cap), None)
     ready = (idx for idx, item in enumerate(retries)
              if item.get("retry_after", 0) <= now and (not cap or counted[item["source"]] < cap))
+    # Give every startup source one actual attempt. After that use sports FIFO fairness.
+    def first_turn(row):
+        return bool(row.get("startup_selected_at")) and not row.get("attempts", 0)
+
     due = min(ready, key=lambda idx: (
-        not bool(retries[idx].get("startup_selected_at")),
+        not first_turn(retries[idx]),
         retries[idx].get("retry_after", 0),
     ), default=None)
-    is_retry = due is not None and (next_index is None or bool(retries[due].get("startup_selected_at")) or
-                                   state["processed_since_retry"] >= settings["retry_fairness_after"])
+    is_retry = due is not None and (
+        next_index is None or first_turn(retries[due])
+        or state["processed_since_retry"] >= settings["retry_fairness_after"]
+    )
     if is_retry:
         chosen = retries.pop(due)
         chosen.pop("retry_after", None)
@@ -653,7 +659,11 @@ def publish_step(settings, state, state_path, yemot, *, startup_item=None):
                     pause = max(exc.retry_after, min(1800, 300 * 2 ** min(consecutive - 1, 3)))
                     state.update(tts_resume_at=now + pause, tts_rate_limit_count=consecutive)
                 delay = max(delay, pause)
-                LOG.warning("Google gTTS returned HTTP 429. Pausing speech for %ss across all sources.", pause)
+                LOG.warning("Google TTS HTTP 429 [%s] | server Retry-After=%ss | retry at %s UTC | scanning continues",
+                            name, exc.retry_after or "unspecified", time.strftime("%H:%M:%S", time.gmtime(now + pause)))
+                with STATUS_LOCK:
+                    STATUS.update(tts_resume_at=now + pause, last_429_source=item["source"],
+                                  last_429_at=int(now), google_retry_after_seconds=exc.retry_after or None)
             item.update(attempts=attempts, retry_after=now + delay, is_retry=False)
             if startup:
                 pending = state["queue"] + state["retry_queue"]
@@ -743,7 +753,10 @@ def publish_startup_round(settings, state, state_path, yemot):
                     age_minutes = max(0, int((now - item["published"]) / 60))
                     result.update(listing=listing, body_chars=len(item.get("body", "")), article_url=item["url"])
                     LOG.info("Startup round [%s] | article age %sm | %s", name, age_minutes, item["title"][:100])
-                    if state.get("tts_resume_at", 0) > time.time():
+                    if any(sent.get("outcome") == "confirmed" and similar(item, sent)
+                           for sent in state["sent"]):
+                        result.update(age_minutes=age_minutes, status="already-confirmed")
+                    elif state.get("tts_resume_at", 0) > time.time():
                         item.update(startup_selected_at=time.time(), retry_after=state["tts_resume_at"], is_retry=False)
                         pending = state["queue"] + state["retry_queue"]
                         if state["in_flight"]:
@@ -753,7 +766,7 @@ def publish_startup_round(settings, state, state_path, yemot):
                         result.update(age_minutes=age_minutes, status="retry-pending")
                     else:
                         result.update(age_minutes=age_minutes, status=publish_step(settings, state, state_path, yemot, startup_item=item))
-                    if result["status"] in ("confirmed", "dry-run", "retry-pending"):
+                    if result["status"] in ("confirmed", "dry-run", "retry-pending", "already-confirmed"):
                         if name not in state["initialized"]:
                             state["initialized"].append(name)
                         state["seen"].update(dict.fromkeys(checked, time.time()))
