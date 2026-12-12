@@ -611,7 +611,8 @@ def publish_step(settings, state, state_path, yemot, *, startup_item=None):
     WATCHDOG.progress("publisher", f"{item['source']}: preparing article", 240)
     with STATUS_LOCK:
         STATUS.update(queued=waiting, active={"source": item["source"], "path": path, "started_at": int(time.time())})
-    retry_note = f" | retry #{item['attempts']}" if is_retry else ""
+    attempts = item.get("attempts", 0)
+    retry_note = (f" | retry #{attempts}" if attempts else " | first attempt after cooldown") if is_retry else ""
     LOG.info("Processing [%s] -> %s | queue waiting: %s | %s%s", name, path, waiting, title, retry_note)
     outcome = None
     try:
@@ -757,7 +758,7 @@ def publish_startup_round(settings, state, state_path, yemot):
                            for sent in state["sent"]):
                         result.update(age_minutes=age_minutes, status="already-confirmed")
                     elif state.get("tts_resume_at", 0) > time.time():
-                        item.update(startup_selected_at=time.time(), retry_after=state["tts_resume_at"], is_retry=False)
+                        item.update(attempts=0, startup_selected_at=time.time(), retry_after=state["tts_resume_at"], is_retry=False)
                         pending = state["queue"] + state["retry_queue"]
                         if state["in_flight"]:
                             pending.append(state["in_flight"])
@@ -883,6 +884,9 @@ def worker(settings, yemot):
             LOG.error("Worker error: %s", safe_error(exc))
             with STATUS_LOCK:
                 STATUS["consecutive_worker_errors"] = STATUS.get("consecutive_worker_errors", 0) + 1
+                errors = STATUS["consecutive_worker_errors"]
+                STATUS.update(active=None, publisher_status="worker-error", last_worker_error=type(exc).__name__)
+            time.sleep(min(30, 2 ** min(errors, 5)) - 1)
             worked = False
         if not worked:
             time.sleep(1)
