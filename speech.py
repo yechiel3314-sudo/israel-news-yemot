@@ -1,21 +1,19 @@
 """Hebrew text normalization and Yemot-compatible speech rendering."""
 from array import array
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
-from importlib.metadata import version, PackageNotFoundError
-from urllib.parse import urlsplit
-import hashlib
+from itertools import islice
 import html
 import logging
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
-from threading import Event, Lock, Thread
+from threading import BoundedSemaphore, Event, Lock, Thread
 import time
 import unicodedata
 import wave
@@ -371,68 +369,11 @@ def ensure_silence_file(silence_path, duration=LINE_PAUSE_SECONDS):
         raise RuntimeError("FFmpeg timed out while creating silence file") from exc
 
 TTS_RATE_LIMIT_GAP_SECONDS = 0.6
+_tts_request_slots = BoundedSemaphore(1)
+_tts_timing_lock = Lock()
+_next_tts_request_at = 0.0
+_tts_resume_at = 0.0
 _tts_request_gap = TTS_RATE_LIMIT_GAP_SECONDS
-_last_tts_request_at = 0.0
-_tts_request_lock = Lock()
-_tts_success_streak = 0
-_TTS_CACHE_VERSION = "google-translate-iw-com-normal-sports-v2"
-_TTS_CACHE_MAX_FILES = 512
-_TTS_CACHE_MAX_BYTES = 64 * 1024 * 1024
-_TTS_CACHE_TTL = 48 * 3600
-_TTS_CACHE_DIR = Path(os.getenv("STATE_DIR") or str(Path(__file__).resolve().parent / "runtime")) / "tts-cache"
-
-
-def _disk_cache_path(text):
-    key = hashlib.sha256((_TTS_CACHE_VERSION + "\0" + text).encode("utf-8")).hexdigest()
-    return _TTS_CACHE_DIR / (key + ".mp3")
-
-
-def _read_cached_audio(path):
-    try:
-        if time.time() - path.stat().st_mtime > _TTS_CACHE_TTL:
-            path.unlink(missing_ok=True)
-            return None
-        audio = path.read_bytes()
-        return audio if audio else None
-    except OSError:
-        return None
-
-
-def _store_cached_audio(path, audio):
-    temporary = None
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=path.parent, prefix="tts-", suffix=".tmp", delete=False) as handle:
-            temporary = Path(handle.name)
-            handle.write(audio)
-        temporary.replace(path)
-        records = []
-        now = time.time()
-        for cached in path.parent.glob("*.mp3"):
-            try:
-                stat = cached.stat()
-                if now - stat.st_mtime > _TTS_CACHE_TTL:
-                    cached.unlink(missing_ok=True)
-                else:
-                    records.append((stat.st_mtime, stat.st_size, cached))
-            except OSError:
-                continue
-        total = sum(row[1] for row in records)
-        count = len(records)
-        for _, size, cached in sorted(records):
-            if count <= _TTS_CACHE_MAX_FILES and total <= _TTS_CACHE_MAX_BYTES:
-                break
-            cached.unlink(missing_ok=True)
-            total -= size
-            count -= 1
-    except OSError:
-        pass  # Audio generation must still work on a read-only or full cache disk.
-    finally:
-        if temporary is not None:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 class TTSRateLimited(RuntimeError):
@@ -453,84 +394,69 @@ def _tts_retry_after(response):
     return 0
 
 
-_tts_transport_logged = False
-
-
-def _package_version(name):
-    try:
-        return version(name)
-    except PackageNotFoundError:
-        return "unknown"
-
-
-def _log_tts_rejection(response):
-    # Log diagnostic flags, never request text, headers with tokens, or response body.
-    host = urlsplit(getattr(response, "url", "") or "").hostname or "unknown"
-    headers = response.headers
-    body = (getattr(response, "text", "") or "")[:8192].lower()
-    unusual = "unusual traffic" in body
-    captcha = "captcha" in body or "/sorry/" in body
-    logger.warning("Google TTS response | status=%s | host=%s | server=%s | content_type=%s | "
-                   "retry_after=%s | unusual_traffic=%s | captcha=%s",
-                   response.status_code, host, headers.get("Server", "unknown"),
-                   headers.get("Content-Type", "unknown"), headers.get("Retry-After", "unspecified"),
-                   unusual, captcha)
+def _wait_for_tts_turn():
+    global _next_tts_request_at
+    while True:
+        with _tts_timing_lock:
+            now = time.monotonic()
+            if _tts_resume_at > now:
+                raise TTSRateLimited(int(_tts_resume_at - now) + 1)
+            delay = _next_tts_request_at - now
+            if delay <= 0:
+                _next_tts_request_at = now + _tts_request_gap
+                return
+        time.sleep(delay)
 
 
 @lru_cache(maxsize=96)
 def _fetch_speech_mp3(text):
-    """Reuse successful Google segments; slow down after an HTTP 429."""
-    global _last_tts_request_at, _tts_request_gap, _tts_success_streak, _tts_transport_logged
-    path = _disk_cache_path(text)
-    with _tts_request_lock:
-        cached = _read_cached_audio(path)
-        if cached is not None:
-            return cached
-        if not _tts_transport_logged:
-            logger.info("Google TTS transport | gTTS=%s | requests=%s | lang=iw | Google default domain | "
-                        "default tokenizer (sports) | proxy configured=%s",
-                        _package_version("gTTS"), _package_version("requests"),
-                        any(os.getenv(name) for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")))
-            _tts_transport_logged = True
-        tts = gTTS(text=text, lang="iw", timeout=(10, 60))
-        audio = bytearray()
-        with closing(tts.stream()) as stream:
-            while True:
-                remaining = _last_tts_request_at + _tts_request_gap - time.monotonic()
-                if remaining > 0:
-                    time.sleep(remaining)
+    global _tts_resume_at, _tts_request_gap, _next_tts_request_at
+    tts = gTTS(text=text, lang="iw", timeout=(10, 60), tokenizer_func=split_text_by_punctuation)
+    audio = bytearray()
+    with closing(tts.stream()) as stream:
+        for _ in tts.get_bodies():
+            with _tts_request_slots:
+                _wait_for_tts_turn()
                 try:
-                    chunk = next(stream)
+                    audio.extend(next(stream))
                 except StopIteration:
-                    break
+                    raise RuntimeError("Google gTTS returned incomplete audio") from None
                 except gTTSError as exc:
-                    _last_tts_request_at = time.monotonic()
                     response = exc.rsp
                     if response is not None and response.status_code == 429:
-                        _log_tts_rejection(response)
-                        _tts_success_streak = 0
-                        _tts_request_gap = min(3.0, max(1.5, _tts_request_gap * 2))
-                        logger.warning("Google rate limit: next requests will be spaced %.1fs apart after cooldown", _tts_request_gap)
-                        raise TTSRateLimited(_tts_retry_after(response)) from exc
+                        retry_after = _tts_retry_after(response)
+                        with _tts_timing_lock:
+                            _tts_resume_at = max(_tts_resume_at, time.monotonic() + max(300, retry_after))
+                            _tts_request_gap = TTS_RATE_LIMIT_GAP_SECONDS
+                        raise TTSRateLimited(retry_after) from exc
                     if response is not None:
                         raise RuntimeError(f"Google gTTS returned HTTP {response.status_code}") from None
                     raise RuntimeError("Google gTTS request failed without an HTTP response") from None
-                _last_tts_request_at = time.monotonic()
-                audio.extend(chunk)
-                _tts_success_streak += 1
-                if _tts_success_streak >= 40:
-                    _tts_success_streak = 0
-                    _tts_request_gap = max(TTS_RATE_LIMIT_GAP_SECONDS, _tts_request_gap * 0.8)
-        if not audio:
-            raise RuntimeError("Google gTTS returned no audio data")
-        output = bytes(audio)
-        _store_cached_audio(path, output)
-        return output
+                finally:
+                    with _tts_timing_lock:
+                        _next_tts_request_at = time.monotonic() + _tts_request_gap
+    if not audio:
+        raise RuntimeError("Google gTTS returned no audio data")
+    return bytes(audio)
 
 
-def _render_segments(chunks, parallel=False):
-    # The news bot has one publisher, just like the sports bot. Never prefetch TTS.
-    yield from map(_fetch_speech_mp3, chunks)
+def _render_segments(chunks, parallel):
+    if not parallel or len(chunks) < 2:
+        yield from map(_fetch_speech_mp3, chunks)
+        return
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="news13-tts") as pool:
+        remaining = iter(chunks)
+        pending = deque(pool.submit(_fetch_speech_mp3, chunk) for chunk in islice(remaining, 3))
+        try:
+            while pending:
+                audio = pending.popleft().result()
+                chunk = next(remaining, None)
+                if chunk is not None:
+                    pending.append(pool.submit(_fetch_speech_mp3, chunk))
+                yield audio
+        finally:
+            for future in pending:
+                future.cancel()
 
 
 def generate_structured_audio(text, output_file, workdir, *, parallel=False, progress=None):
