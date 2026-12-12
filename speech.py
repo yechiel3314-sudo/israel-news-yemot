@@ -1,20 +1,16 @@
 """Hebrew text normalization and Yemot-compatible speech rendering."""
 from array import array
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
-from itertools import islice
 import html
 import logging
 import os
 import re
-import shutil
 import subprocess
 import sys
-from threading import BoundedSemaphore, Event, Lock, Thread
+from threading import Event, Lock, Thread
 import time
 import unicodedata
 import wave
@@ -370,11 +366,9 @@ def ensure_silence_file(silence_path, duration=LINE_PAUSE_SECONDS):
         raise RuntimeError("FFmpeg timed out while creating silence file") from exc
 
 TTS_RATE_LIMIT_GAP_SECONDS = 0.6
-_tts_request_slots = BoundedSemaphore(1)
-_tts_timing_lock = Lock()
-_next_tts_request_at = 0.0
-_tts_resume_at = 0.0
 _tts_request_gap = TTS_RATE_LIMIT_GAP_SECONDS
+_last_tts_request_at = 0.0
+_tts_request_lock = Lock()
 
 
 class TTSRateLimited(RuntimeError):
@@ -395,93 +389,39 @@ def _tts_retry_after(response):
     return 0
 
 
-def _wait_for_tts_turn():
-    global _next_tts_request_at
-    while True:
-        with _tts_timing_lock:
-            now = time.monotonic()
-            if _tts_resume_at > now:
-                raise TTSRateLimited(int(_tts_resume_at - now) + 1)
-            delay = _next_tts_request_at - now
-            if delay <= 0:
-                _next_tts_request_at = now + _tts_request_gap
-                return
-        time.sleep(delay)
-
-
 @lru_cache(maxsize=96)
 def _fetch_speech_mp3(text):
-    global _tts_resume_at, _tts_request_gap, _next_tts_request_at
+    """Same serial Google request pacing as the sports worker."""
+    global _last_tts_request_at
     tts = gTTS(text=text, lang="iw", timeout=(10, 60), tokenizer_func=split_text_by_punctuation)
     audio = bytearray()
-    with closing(tts.stream()) as stream:
-        for _ in tts.get_bodies():
-            with _tts_request_slots:
-                _wait_for_tts_turn()
-                try:
-                    audio.extend(next(stream))
-                except StopIteration:
-                    raise RuntimeError("Google gTTS returned incomplete audio") from None
-                except gTTSError as exc:
-                    response = exc.rsp
-                    if response is not None and response.status_code == 429:
-                        retry_after = _tts_retry_after(response)
-                        with _tts_timing_lock:
-                            _tts_resume_at = max(_tts_resume_at, time.monotonic() + max(300, retry_after))
-                            _tts_request_gap = TTS_RATE_LIMIT_GAP_SECONDS
-                        raise TTSRateLimited(retry_after) from exc
-                    if response is not None:
-                        raise RuntimeError(f"Google gTTS returned HTTP {response.status_code}") from None
-                    raise RuntimeError("Google gTTS request failed without an HTTP response") from None
-                finally:
-                    with _tts_timing_lock:
-                        _next_tts_request_at = time.monotonic() + _tts_request_gap
+    with _tts_request_lock, closing(tts.stream()) as stream:
+        while True:
+            remaining = _last_tts_request_at + _tts_request_gap - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
+            try:
+                chunk = next(stream)
+            except StopIteration:
+                break
+            except gTTSError as exc:
+                _last_tts_request_at = time.monotonic()
+                response = exc.rsp
+                if response is not None and response.status_code == 429:
+                    raise TTSRateLimited(_tts_retry_after(response)) from exc
+                if response is not None:
+                    raise RuntimeError(f"Google gTTS returned HTTP {response.status_code}") from None
+                raise RuntimeError("Google gTTS request failed without an HTTP response") from None
+            _last_tts_request_at = time.monotonic()
+            audio.extend(chunk)
     if not audio:
         raise RuntimeError("Google gTTS returned no audio data")
     return bytes(audio)
 
 
-def _render_segments(chunks, parallel):
-    if not parallel or len(chunks) < 2:
-        yield from map(_fetch_speech_mp3, chunks)
-        return
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="news13-tts") as pool:
-        remaining = iter(chunks)
-        pending = deque(pool.submit(_fetch_speech_mp3, chunk) for chunk in islice(remaining, 3))
-        try:
-            while pending:
-                audio = pending.popleft().result()
-                chunk = next(remaining, None)
-                if chunk is not None:
-                    pending.append(pool.submit(_fetch_speech_mp3, chunk))
-                yield audio
-        finally:
-            for future in pending:
-                future.cancel()
-
-
-def _offline_available():
-    return (os.getenv("TTS_OFFLINE_FALLBACK", "1").strip().lower() not in ("0", "false", "no")
-            and shutil.which("espeak-ng") is not None)
-
-
-def _offline_segment_mp3(text):
-    # Use a local Hebrew voice only while the online service is rate limited.
-    wav = subprocess.run(
-        ["espeak-ng", "-v", "he", "-s", "150", "--stdout", "--stdin"],
-        input=text.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        check=True, timeout=20,
-    ).stdout
-    if len(wav) < 45:
-        raise RuntimeError("Offline Hebrew TTS returned no audio")
-    mp3 = subprocess.run(
-        ["ffmpeg", "-v", "error", "-f", "wav", "-i", "pipe:0", "-ar", "24000",
-         "-ac", "1", "-c:a", "libmp3lame", "-f", "mp3", "pipe:1"],
-        input=wav, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=20,
-    ).stdout
-    if not mp3:
-        raise RuntimeError("Offline Hebrew TTS MP3 encoding returned no audio")
-    return mp3
+def _render_segments(chunks, parallel=False):
+    # The news bot has one publisher, just like the sports bot. Never prefetch TTS.
+    yield from map(_fetch_speech_mp3, chunks)
 
 
 def generate_structured_audio(text, output_file, workdir, *, parallel=False, progress=None):
@@ -502,47 +442,22 @@ def generate_structured_audio(text, output_file, workdir, *, parallel=False, pro
     total = len(chunks)
 
     try:
-        offline = False
-        with _tts_timing_lock:
-            if _tts_resume_at > time.monotonic():
-                offline = _offline_available()
-        while True:
-            label = "Offline Hebrew TTS" if offline else "Google TTS"
-            concat_entries.clear()
-            try:
-                with log_while_waiting(f"{label} synthesis ({total} segments)"):
+        with log_while_waiting(f"Google TTS synthesis ({total} segments)"):
+            last_progress = time.monotonic()
+            for number, audio in enumerate(_render_segments(chunks, parallel), start=1):
+                if number == 1 or time.monotonic() - last_progress >= PROGRESS_INTERVAL_SECONDS:
+                    logger.info("Google TTS: received segment %d/%d", number, total)
                     last_progress = time.monotonic()
-                    rendered = map(_offline_segment_mp3, chunks) if offline else _render_segments(chunks, parallel)
-                    number = 0
-                    for number, audio in enumerate(rendered, start=1):
-                        if number == 1 or time.monotonic() - last_progress >= PROGRESS_INTERVAL_SECONDS:
-                            logger.info("%s: received segment %d/%d", label, number, total)
-                            last_progress = time.monotonic()
-                        if progress:
-                            progress(f"{label} segment {number}/{total}")
-                        seg_file = os.path.join(workdir, f"segment_{number}.mp3")
-                        temp_files.append(seg_file)
-                        with open(seg_file, "wb") as handle:
-                            handle.write(audio)
-                        concat_entries.append(seg_file)
-                        if number < total and number in paragraph_ends:
-                            concat_entries.append(silence_file)
-                    if number != total:
-                        raise RuntimeError(f"{label} returned incomplete audio")
-                    logger.info("%s: completed %d/%d segments", label, total, total)
-                break
-            except TTSRateLimited as exc:
-                if offline or not _offline_available():
-                    raise
-                logger.warning("Google TTS rate limited; restarting this article with offline Hebrew speech")
-                offline = True
-            except Exception as exc:
-                if offline:
-                    logger.error("Offline Hebrew speech failed: %s", type(exc).__name__)
-                    with _tts_timing_lock:
-                        remaining = max(1, int(_tts_resume_at - time.monotonic()) + 1)
-                    raise TTSRateLimited(remaining) from exc
-                raise
+                if progress:
+                    progress(f"speech segment {number}/{total}")
+                seg_file = os.path.join(workdir, f"segment_{number}.mp3")
+                temp_files.append(seg_file)
+                with open(seg_file, "wb") as handle:
+                    handle.write(audio)
+                concat_entries.append(seg_file)
+                if number < total and number in paragraph_ends:
+                    concat_entries.append(silence_file)
+            logger.info("Google TTS: completed %d/%d segments", total, total)
 
         list_file = os.path.join(workdir, "concat.txt")
         temp_files.append(list_file)
