@@ -4,6 +4,8 @@ from contextlib import closing, contextmanager
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
+from importlib.metadata import version, PackageNotFoundError
+from urllib.parse import urlsplit
 import hashlib
 import html
 import logging
@@ -373,7 +375,7 @@ _tts_request_gap = TTS_RATE_LIMIT_GAP_SECONDS
 _last_tts_request_at = 0.0
 _tts_request_lock = Lock()
 _tts_success_streak = 0
-_TTS_CACHE_VERSION = "google-translate-iw-com-normal-v1"
+_TTS_CACHE_VERSION = "google-translate-iw-com-normal-sports-v2"
 _TTS_CACHE_MAX_FILES = 512
 _TTS_CACHE_MAX_BYTES = 64 * 1024 * 1024
 _TTS_CACHE_TTL = 48 * 3600
@@ -451,16 +453,46 @@ def _tts_retry_after(response):
     return 0
 
 
+_tts_transport_logged = False
+
+
+def _package_version(name):
+    try:
+        return version(name)
+    except PackageNotFoundError:
+        return "unknown"
+
+
+def _log_tts_rejection(response):
+    # Log diagnostic flags, never request text, headers with tokens, or response body.
+    host = urlsplit(getattr(response, "url", "") or "").hostname or "unknown"
+    headers = response.headers
+    body = (getattr(response, "text", "") or "")[:8192].lower()
+    unusual = "unusual traffic" in body
+    captcha = "captcha" in body or "/sorry/" in body
+    logger.warning("Google TTS response | status=%s | host=%s | server=%s | content_type=%s | "
+                   "retry_after=%s | unusual_traffic=%s | captcha=%s",
+                   response.status_code, host, headers.get("Server", "unknown"),
+                   headers.get("Content-Type", "unknown"), headers.get("Retry-After", "unspecified"),
+                   unusual, captcha)
+
+
 @lru_cache(maxsize=96)
 def _fetch_speech_mp3(text):
     """Reuse successful Google segments; slow down after an HTTP 429."""
-    global _last_tts_request_at, _tts_request_gap, _tts_success_streak
+    global _last_tts_request_at, _tts_request_gap, _tts_success_streak, _tts_transport_logged
     path = _disk_cache_path(text)
     with _tts_request_lock:
         cached = _read_cached_audio(path)
         if cached is not None:
             return cached
-        tts = gTTS(text=text, lang="iw", timeout=(10, 60), tokenizer_func=split_text_by_punctuation)
+        if not _tts_transport_logged:
+            logger.info("Google TTS transport | gTTS=%s | requests=%s | lang=iw | Google default domain | "
+                        "default tokenizer (sports) | proxy configured=%s",
+                        _package_version("gTTS"), _package_version("requests"),
+                        any(os.getenv(name) for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")))
+            _tts_transport_logged = True
+        tts = gTTS(text=text, lang="iw", timeout=(10, 60))
         audio = bytearray()
         with closing(tts.stream()) as stream:
             while True:
@@ -475,6 +507,7 @@ def _fetch_speech_mp3(text):
                     _last_tts_request_at = time.monotonic()
                     response = exc.rsp
                     if response is not None and response.status_code == 429:
+                        _log_tts_rejection(response)
                         _tts_success_streak = 0
                         _tts_request_gap = min(3.0, max(1.5, _tts_request_gap * 2))
                         logger.warning("Google rate limit: next requests will be spaced %.1fs apart after cooldown", _tts_request_gap)
