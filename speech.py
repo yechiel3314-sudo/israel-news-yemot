@@ -11,6 +11,7 @@ import html
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 from threading import BoundedSemaphore, Event, Lock, Thread
@@ -459,6 +460,30 @@ def _render_segments(chunks, parallel):
                 future.cancel()
 
 
+def _offline_available():
+    return (os.getenv("TTS_OFFLINE_FALLBACK", "1").strip().lower() not in ("0", "false", "no")
+            and shutil.which("espeak-ng") is not None)
+
+
+def _offline_segment_mp3(text):
+    # Use a local Hebrew voice only while the online service is rate limited.
+    wav = subprocess.run(
+        ["espeak-ng", "-v", "he", "-s", "150", "--stdout", "--stdin"],
+        input=text.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        check=True, timeout=20,
+    ).stdout
+    if len(wav) < 45:
+        raise RuntimeError("Offline Hebrew TTS returned no audio")
+    mp3 = subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "wav", "-i", "pipe:0", "-ar", "24000",
+         "-ac", "1", "-c:a", "libmp3lame", "-f", "mp3", "pipe:1"],
+        input=wav, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=20,
+    ).stdout
+    if not mp3:
+        raise RuntimeError("Offline Hebrew TTS MP3 encoding returned no audio")
+    return mp3
+
+
 def generate_structured_audio(text, output_file, workdir, *, parallel=False, progress=None):
     chunks = []
     paragraph_ends = set()
@@ -477,22 +502,47 @@ def generate_structured_audio(text, output_file, workdir, *, parallel=False, pro
     total = len(chunks)
 
     try:
-        with log_while_waiting(f"Google TTS synthesis ({total} segments)"):
-            last_progress = time.monotonic()
-            for number, audio in enumerate(_render_segments(chunks, parallel), start=1):
-                if number == 1 or time.monotonic() - last_progress >= PROGRESS_INTERVAL_SECONDS:
-                    logger.info("Google TTS: received segment %d/%d", number, total)
+        offline = False
+        with _tts_timing_lock:
+            if _tts_resume_at > time.monotonic():
+                offline = _offline_available()
+        while True:
+            label = "Offline Hebrew TTS" if offline else "Google TTS"
+            concat_entries.clear()
+            try:
+                with log_while_waiting(f"{label} synthesis ({total} segments)"):
                     last_progress = time.monotonic()
-                if progress:
-                    progress(f"speech segment {number}/{total}")
-                seg_file = os.path.join(workdir, f"segment_{number}.mp3")
-                temp_files.append(seg_file)
-                with open(seg_file, "wb") as handle:
-                    handle.write(audio)
-                concat_entries.append(seg_file)
-                if number < total and number in paragraph_ends:
-                    concat_entries.append(silence_file)
-            logger.info("Google TTS: completed %d/%d segments", total, total)
+                    rendered = map(_offline_segment_mp3, chunks) if offline else _render_segments(chunks, parallel)
+                    number = 0
+                    for number, audio in enumerate(rendered, start=1):
+                        if number == 1 or time.monotonic() - last_progress >= PROGRESS_INTERVAL_SECONDS:
+                            logger.info("%s: received segment %d/%d", label, number, total)
+                            last_progress = time.monotonic()
+                        if progress:
+                            progress(f"{label} segment {number}/{total}")
+                        seg_file = os.path.join(workdir, f"segment_{number}.mp3")
+                        temp_files.append(seg_file)
+                        with open(seg_file, "wb") as handle:
+                            handle.write(audio)
+                        concat_entries.append(seg_file)
+                        if number < total and number in paragraph_ends:
+                            concat_entries.append(silence_file)
+                    if number != total:
+                        raise RuntimeError(f"{label} returned incomplete audio")
+                    logger.info("%s: completed %d/%d segments", label, total, total)
+                break
+            except TTSRateLimited as exc:
+                if offline or not _offline_available():
+                    raise
+                logger.warning("Google TTS rate limited; restarting this article with offline Hebrew speech")
+                offline = True
+            except Exception as exc:
+                if offline:
+                    logger.error("Offline Hebrew speech failed: %s", type(exc).__name__)
+                    with _tts_timing_lock:
+                        remaining = max(1, int(_tts_resume_at - time.monotonic()) + 1)
+                    raise TTSRateLimited(remaining) from exc
+                raise
 
         list_file = os.path.join(workdir, "concat.txt")
         temp_files.append(list_file)
