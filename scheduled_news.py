@@ -75,9 +75,14 @@ class ScheduledYemot(bot.Yemot):
         return d["files"]
 
     def preflight(self):
-        for path in sorted(ALLOWED):
-            self.list_exact(path)
+        listings = {path: self.list_exact(path) for path in sorted(ALLOWED)}
         LOG.info("Yemot read-only credential and all five routes verified")
+        for path, files in listings.items():
+            try:
+                if not self.retain(path, listed=files):
+                    LOG.warning("Retention pending for %s", path)
+            except Exception as exc:
+                LOG.warning("Retention skipped for %s: %s", path, type(exc).__name__)
 
     def upload(self, file, path, token, max_files):
         if path not in ALLOWED:
@@ -92,44 +97,118 @@ class ScheduledYemot(bot.Yemot):
             LOG.warning("Yemot accepted upload but did not return an exact audio path; cleanup skipped")
             return True
         try:
-            self.record_and_limit(path, parts[-1], max_files)
+            if not self.record_and_limit(path, parts[-1], max_files):
+                LOG.warning("Retention pending for %s", path)
         except Exception as exc:
             # Never retry an already-confirmed upload because maintenance failed.
             LOG.warning("Retention skipped after confirmed upload: %s", type(exc).__name__)
         return True
 
     def record_and_limit(self, path, uploaded, max_files):
-        files = {f["name"]: bot._yemot_audio_identity(f) for f in self.list_exact(path)
-                 if isinstance(f, dict) and f.get("exists", True) and re.fullmatch(r"[0-9]+\.wav", str(f.get("name", "")), re.I)}
-        if not files.get(uploaded):
-            return
-        registry_path = STATE_DIR / "yemot_uploads.json"
-        registry = json.loads(registry_path.read_text()) if registry_path.exists() else {}
-        if not isinstance(registry, dict):
-            raise ValueError("Invalid registry")
-        tracked = registry.get(path, {})
-        if not isinstance(tracked, dict):
-            raise ValueError("Invalid tracked files")
-        tracked = {name: identity for name, identity in tracked.items() if name != uploaded and files.get(name) == identity and identity}
-        tracked[uploaded] = files[uploaded]
-        registry[path] = tracked
-        ORIGINAL_SAVE(registry_path, registry)
-        # Only remove files previously verified as uploads from this runner, never system prompts.
-        excess = max(0, len(files) - max_files)
-        for name in list(tracked)[:min(excess, 10)]:
-            if name == uploaded:
-                break
-            current = {f["name"]: bot._yemot_audio_identity(f) for f in self.list_exact(path)
-                       if isinstance(f, dict) and f.get("exists", True) and isinstance(f.get("name"), str)}
-            if current.get(name) != tracked[name] or not re.fullmatch(r"[0-9]+\.wav", name, re.I):
-                continue
-            target = path + name
-            d = self.request("FileAction", {"action": "delete", "what0": target})
-            if d.get("responseStatus") != "OK" or not any(isinstance(report, dict) and report.get("success") is True and bot._yemot_path_parts(report.get("what")) == bot._yemot_path_parts(target) for report in (d.get("reports") or [])):
-                break
-            tracked.pop(name)
-            ORIGINAL_SAVE(registry_path, registry)
-            LOG.info("Retention: removed one previously verified recording in %s", path)
+        return self.retain(path, max_files)
+
+    def _retention_inventory(self, path, *, listed=None):
+        if path not in ALLOWED:
+            raise RuntimeError("Unexpected retention route")
+        return {f["name"]:f for f in (self.list_exact(path) if listed is None else listed)
+                if isinstance(f,dict) and isinstance(f.get("name"),str) and f.get("exists",True)}
+
+    @staticmethod
+    def _retention_numbered(files):
+        result = sorted((int(n.split(".")[0]),n) for n in files if re.fullmatch(r"[0-9]+\.wav",n,re.I))
+        if len({i for i,_ in result}) != len(result):
+            raise RuntimeError("Ambiguous numeric slots")
+        return result
+
+    def retain(self, folder, max_files=150, *, nightly=False, listed=None):
+        """Keep at most 150 newest numbered article recordings after uploads, plus a daily safeguard.
+        At slot 950 the same rollover executes immediately. Only numeric WAVs are eligible.
+        """
+        if folder not in ALLOWED or max_files != 150:
+            raise RuntimeError('Invalid retention scope')
+        files=self._retention_inventory(folder, listed=listed)
+        numbered=self._retention_numbered(files)
+        if not numbered:
+            return True
+        high=numbered[-1][0]
+        if nightly:
+            if len(numbered)<=max_files and high<700:
+                return True
+        elif len(numbered)<=max_files and high<950-1:
+            return True
+        if any(not bot._yemot_audio_identity(files[n]) for _,n in numbered):
+            LOG.warning('Retention identity unavailable in %s', folder)
+            return False
+        keep=numbered[-max_files:]
+        keep_names={name for _,name in keep}
+        old=[name for _,name in numbered if name not in keep_names]
+        protected={n:bot._yemot_audio_identity(f) for n,f in files.items()
+                   if not re.fullmatch(r"\d+\.wav",n,re.IGNORECASE)}
+        for i in range(0,len(old),15):
+            batch=old[i:i+15]
+            # Do not delete a name that was overwritten after the original listing.
+            current=self._retention_inventory(folder)
+            safe=[n for n in batch if bot._yemot_audio_identity(files[n])
+                  and n in current and bot._yemot_audio_identity(current[n])==bot._yemot_audio_identity(files[n])]
+            if safe:
+                try:
+                    result=self.request("FileAction", {"action": "delete", **{f"what{i}": folder+n for i,n in enumerate(safe)}})
+                    if result.get("responseStatus")!="OK":
+                        LOG.warning("News retention: deletion batch not fully confirmed in %s",folder)
+                        return False
+                except Exception as e:
+                    LOG.warning("News retention: batch error %s (%s)",folder,type(e).__name__)
+                    return False
+        current=self._retention_inventory(folder)
+        if any(n in current for n in old):
+            LOG.warning("News retention: old audio remains in %s; no renumbering attempted.",folder)
+            return False
+        # New external uploads or modified files abort renumbering instead of risking collisions.
+        current_numbered=self._retention_numbered(current)
+        if set(n for _,n in current_numbered)!=keep_names:
+            LOG.warning("News retention: folder changed during cleanup %s; no renumbering attempted.",folder)
+            return False
+        if any(bot._yemot_audio_identity(files[n])!=bot._yemot_audio_identity(current[n]) for n in keep_names):
+            LOG.warning("News retention: a kept recording changed in %s; skipped moves.",folder)
+            return False
+        should_renumber=high>=700
+        if should_renumber:
+            occupied=set(current)
+            for slot,(_,name) in enumerate(keep):
+                dest=f"{slot:03d}.wav"
+                if name==dest:
+                    continue
+                # Never overwrite a surviving recording or a protected filename.
+                if dest in occupied:
+                    LOG.warning("News retention: occupied target in %s; stopping safely.",folder)
+                    return False
+                try:
+                    d=self.request("FileAction", {"action": "move", "what0": folder+name, "target": folder+dest})
+                    reports=d.get("reports") or []
+                    if d.get("responseStatus")!="OK" or d.get("success") is False or any(
+                        isinstance(report,dict) and report.get("success") is False for report in reports
+                    ):
+                        LOG.warning("News retention: move not confirmed in %s; original retained.",folder)
+                        return False
+                except Exception as e:
+                    LOG.warning("News retention: move failed in %s (%s); original retained.",folder,type(e).__name__)
+                    return False
+                occupied.remove(name);occupied.add(dest)
+        final=self._retention_inventory(folder)
+        final_wavs=self._retention_numbered(final)
+        protected_ok=all(name in final and bot._yemot_audio_identity(final[name])==identity for name,identity in protected.items())
+        expected_names={f"{i:03d}.wav" for i in range(len(keep))} if should_renumber else keep_names
+        expected_sizes={f"{i:03d}.wav" if should_renumber else name: str(files[name].get("size",""))
+                        for i,(_,name) in enumerate(keep)}
+        sizes_ok=all(name in final and str(final[name].get("size",""))==size
+                     for name,size in expected_sizes.items())
+        if not protected_ok or not sizes_ok or set(n for _,n in final_wavs)!=expected_names:
+            LOG.warning("News retention: final verification not confirmed in %s.",folder)
+            return False
+        LOG.info("News retention verified: %s, before=%d, deleted=%d, kept=%d, renumbered=%s",
+                    folder,len(numbered),len(old),len(keep),should_renumber)
+        return True
+
 
 
 def pending(state):
