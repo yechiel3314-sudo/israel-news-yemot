@@ -159,6 +159,8 @@ def _http_get(url, headers, impersonate="chrome", timeout=TIMEOUT):
 
 def fetch(source, url, accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", *, timeout=TIMEOUT):
     last_exc = None
+    # C14 is a machine-readable RSS publisher: use a transparent HTTP reader.
+    direct_reader = source["id"] == "c14"
     profiles = IMPERSONATE_PROFILES if source["id"] == "kan11" else ("chrome",)
     for attempt_idx, profile in enumerate(profiles):
         current_url = url
@@ -171,7 +173,13 @@ def fetch(source, url, accept="text/html,application/xhtml+xml,application/xml;q
                     "Accept": accept,
                     "Referer": f"https://{source['hosts'][0]}/",
                 }
-                response = _http_get(current_url, headers, impersonate=profile, timeout=timeout)
+                if direct_reader:
+                    response = requests.get(current_url, headers={
+                        **DEFAULT_HEADERS, "Accept": accept,
+                        "User-Agent": "YemotNewsReader/1.0 (RSS reader)",
+                    }, timeout=timeout, allow_redirects=False)
+                else:
+                    response = _http_get(current_url, headers, impersonate=profile, timeout=timeout)
                 if 300 <= response.status_code < 400 and response.headers.get("Location"):
                     current_url = urljoin(current_url, response.headers["Location"])
                     continue
@@ -346,6 +354,9 @@ def read_listing(source):
             resp = getattr(exc, "response", None)
             status = getattr(resp, "status_code", None)
             errors.append(f"{urlsplit(listing['url']).hostname}{urlsplit(listing['url']).path}: {status or type(exc).__name__}")
+            if source["id"] == "c14" and status in (403, 429):
+                # Do not repeatedly request other endpoints when access is denied or rate-limited.
+                break
     return [], "; ".join(errors), ""
 
 
