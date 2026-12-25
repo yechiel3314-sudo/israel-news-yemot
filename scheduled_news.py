@@ -177,7 +177,8 @@ def scan_once(settings, state):
         # C14 must be a full article from the publisher site, never a short social post.
         if source["id"] == "c14":
             source = dict(source, social_fallback=False)
-        result = bot.scan_source(source, opts, seen, not first, now)
+        # For C14, inspect more than one candidate so a short latest item does not block a full initial article.
+        result = bot.scan_source(source, opts, seen, not first or source["id"] == "c14", now)
         if source["id"] == "c14" and not result[3]:
             sid, items, checked, error, reasons, listing = result
             valid = [item for item in items if c14_full_article(item)]
