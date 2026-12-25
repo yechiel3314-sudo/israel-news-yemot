@@ -1,0 +1,62 @@
+name: Update Yemot from Israel News
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      check_only:
+        description: Check publisher sources without audio uploads
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: israel-news-yemot-main
+  cancel-in-progress: false
+jobs:
+  update:
+    if: vars.NEWS_UPLOAD_ENABLED == 'true' || inputs.check_only == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      STATE_DIR: ${{ github.workspace }}/.news-state
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Ensure FFmpeg
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          fi
+      - name: Install dependencies
+        run: pip install -q -r requirements.txt
+      - name: Check sources only
+        if: inputs.check_only == true
+        run: python -u scheduled_news.py --check-only
+      - name: Run bounded update
+        if: inputs.check_only != true
+        env:
+          YEMOT_TOKEN: ${{ secrets.YEMOT_TOKEN }}
+        run: python -u scheduled_news.py
+      - name: Persist news state
+        if: always() && !cancelled() && inputs.check_only != true
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          for path in .news-state/state.json .news-state/yemot_uploads.json; do
+            if [ -f "$path" ]; then
+              python -m json.tool "$path" >/dev/null
+              git add "$path"
+            fi
+          done
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m 'Update Israel news state [skip ci]'
+          git pull --rebase origin main
+          git push origin HEAD:main
