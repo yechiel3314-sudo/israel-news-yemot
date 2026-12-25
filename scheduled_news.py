@@ -1,0 +1,265 @@
+"""Bounded GitHub Actions runner for the existing Israel news bot."""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from copy import deepcopy
+from collections import Counter
+import hashlib
+import json
+import logging
+import os
+import re
+import sys
+import time
+
+import requests
+import news_bot as bot
+
+HERE = Path(__file__).resolve().parent
+STATE_DIR = Path(os.environ.get("STATE_DIR", str(HERE / ".news-state")))
+STATE_PATH = STATE_DIR / "state.json"
+ROOT = "3/1"
+ALLOWED = {f"ivr2:{ROOT}/{i}/" for i in range(1, 6)}
+LOOKBACK = 35 * 60
+MAX_BATCH = 15
+PREFERRED_PER_SOURCE = 3
+MAX_WORK_SECONDS = 24 * 60
+ORIGINAL_SAVE = bot.save_state
+LOG = logging.getLogger("israel-news")
+
+
+def save_state(path, state):
+    """Public git state contains identity/checkpoints, not scraped article bodies."""
+    if Path(path) == STATE_PATH:
+        state = deepcopy(state)
+        for key in ("queue", "retry_queue", "sent"):
+            for item in state.get(key, []):
+                item.pop("body", None)
+                item.pop("summary", None)
+        if isinstance(state.get("in_flight"), dict):
+            state["in_flight"].pop("body", None)
+            state["in_flight"].pop("summary", None)
+    ORIGINAL_SAVE(path, state)
+
+
+def revision():
+    h = hashlib.sha256()
+    for name in ("scheduled_news.py", "news_bot.py", "publishers.py", "speech.py", "config.json"):
+        h.update((HERE / name).read_bytes())
+    return h.hexdigest()
+
+
+class ScheduledYemot(bot.Yemot):
+    """Use the explicit API-key header; never put credentials in URLs or logs."""
+    def __init__(self):
+        super().__init__()
+        if not self.token:
+            raise RuntimeError("YEMOT_TOKEN required")
+        self.static_token = True
+
+    def session_token(self, force_refresh=False):
+        return self.token
+
+    def request(self, endpoint, data, *, files=None, timeout=(8, 35)):
+        r = requests.post(f"{bot.YEMOT_API}/{endpoint}", data=data,
+                          files=files, headers={"Authorization": self.token, "Accept": "application/json"},
+                          timeout=timeout)
+        r.raise_for_status()
+        return r.json()
+
+    def list_exact(self, path):
+        if path not in ALLOWED:
+            raise RuntimeError("Unexpected news route")
+        d = self.request("GetIVR2Dir", {"path": path})
+        if d.get("responseStatus") != "OK" or bot._yemot_path_parts(d.get("thisPath")) != bot._yemot_path_parts(path) or not isinstance(d.get("files"), list):
+            raise RuntimeError("Yemot did not verify news route")
+        return d["files"]
+
+    def preflight(self):
+        for path in sorted(ALLOWED):
+            self.list_exact(path)
+        LOG.info("Yemot read-only credential and all five routes verified")
+
+    def upload(self, file, path, token, max_files):
+        if path not in ALLOWED:
+            raise RuntimeError("Unexpected upload destination")
+        with file.open("rb") as audio:
+            result = self.request("UploadFile", {"path": path, "autoNumbering": "true", "convertAudio": "1"},
+                                  files={"file": ("news.wav", audio, "audio/wav")}, timeout=(15, 240))
+        if result.get("responseStatus") != "OK":
+            return False
+        parts = bot._yemot_path_parts(result.get("path"))
+        if not parts or (parts[:-1] != bot._yemot_path_parts(path) or not re.fullmatch(r"[0-9]+\.wav", parts[-1], re.I)):
+            LOG.warning("Yemot accepted upload but did not return an exact audio path; cleanup skipped")
+            return True
+        try:
+            self.record_and_limit(path, parts[-1], max_files)
+        except Exception as exc:
+            # Never retry an already-confirmed upload because maintenance failed.
+            LOG.warning("Retention skipped after confirmed upload: %s", type(exc).__name__)
+        return True
+
+    def record_and_limit(self, path, uploaded, max_files):
+        files = {f["name"]: bot._yemot_audio_identity(f) for f in self.list_exact(path)
+                 if isinstance(f, dict) and f.get("exists", True) and re.fullmatch(r"[0-9]+\.wav", str(f.get("name", "")), re.I)}
+        if not files.get(uploaded):
+            return
+        registry_path = STATE_DIR / "yemot_uploads.json"
+        registry = json.loads(registry_path.read_text()) if registry_path.exists() else {}
+        if not isinstance(registry, dict):
+            raise ValueError("Invalid registry")
+        tracked = registry.get(path, {})
+        if not isinstance(tracked, dict):
+            raise ValueError("Invalid tracked files")
+        tracked = {name: identity for name, identity in tracked.items() if name != uploaded and files.get(name) == identity and identity}
+        tracked[uploaded] = files[uploaded]
+        registry[path] = tracked
+        ORIGINAL_SAVE(registry_path, registry)
+        # Only remove files previously verified as uploads from this runner, never system prompts.
+        excess = max(0, len(files) - max_files)
+        for name in list(tracked)[:min(excess, 10)]:
+            if name == uploaded:
+                break
+            current = {f["name"]: bot._yemot_audio_identity(f) for f in self.list_exact(path)
+                       if isinstance(f, dict) and f.get("exists", True) and isinstance(f.get("name"), str)}
+            if current.get(name) != tracked[name] or not re.fullmatch(r"[0-9]+\.wav", name, re.I):
+                continue
+            target = path + name
+            d = self.request("FileAction", {"action": "delete", "what0": target})
+            if d.get("responseStatus") != "OK" or not any(isinstance(report, dict) and report.get("success") is True and bot._yemot_path_parts(report.get("what")) == bot._yemot_path_parts(target) for report in (d.get("reports") or [])):
+                break
+            tracked.pop(name)
+            ORIGINAL_SAVE(registry_path, registry)
+            LOG.info("Retention: removed one previously verified recording in %s", path)
+
+
+def pending(state):
+    return state["queue"] + state["retry_queue"] + ([state["in_flight"]] if state.get("in_flight") else [])
+
+
+def still_recent(item, now):
+    return now - item.get("published", 0) <= LOOKBACK or now - item.get("startup_selected_at", 0) <= bot.DAY
+
+
+def scan_once(settings, state):
+    now = time.time()
+    state["sent"] = [row for row in state["sent"] if now - row.get("sent_at", 0) < 7 * bot.DAY]
+    for key in ("queue", "retry_queue"):
+        state[key] = [row for row in state[key] if still_recent(row, now)]
+    old_revision = state.get("bootstrap_revision")
+    current_revision = revision()
+    if old_revision != current_revision:
+        state["bootstrap_revision"] = current_revision
+        state["initialized"] = []
+        LOG.info("New code/feed revision; one initial article per source")
+    known = state["sent"] + pending(state)
+    initialized = set(state["initialized"])
+
+    def read(source):
+        seen = {row["url"] for row in known if row["source"] == source["id"]}
+        first = source["id"] not in initialized
+        opts = dict(settings, max_story_age_minutes=float("inf") if first else 35,
+                    startup_latest_per_source=1)
+        return bot.scan_source(source, opts, seen, not first, now)
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = [pool.submit(read, source) for source in settings["sources"]]
+        healthy = 0
+        added = 0
+        for source, future in zip(settings["sources"], futures):
+            sid = source["id"]
+            try:
+                _, items, _, error, reasons, listing = future.result()
+            except Exception as exc:
+                LOG.warning("Source %s unavailable: %s", sid, type(exc).__name__)
+                continue
+            if error:
+                LOG.warning("Source %s unavailable: %s", sid, error)
+                continue
+            healthy += 1
+            first = sid not in initialized
+            for item in sorted(items, key=lambda row: row["published"], reverse=True):
+                if any(bot.similar(item, other) for other in known):
+                    if first:
+                        initialized.add(sid)
+                    continue
+                if not first and not still_recent(item, now):
+                    continue
+                item["attempts"] = 0
+                if first:
+                    item["startup_selected_at"] = now
+                state["queue"].append(item)
+                known.append(item)
+                added += 1
+                if first:
+                    initialized.add(sid)
+                    break
+            LOG.info("Source %s OK (%s), candidates=%d", sid, listing.split(" ", 1)[0], len(items))
+        state["initialized"] = sorted(initialized)
+        # Preserve bounded backlog, newest first, while protecting the initial one-per-source round.
+        state["queue"].sort(key=lambda row: (bool(row.get("startup_selected_at")), row["published"]), reverse=True)
+        state["queue"] = state["queue"][:150]
+        LOG.info("Scan complete: sources %d/5 OK | +%d detected | waiting=%d | retry=%d | bootstrap=%d/5",
+                 healthy, added, len(state["queue"]), len(state["retry_queue"]), len(initialized))
+        save_state(STATE_PATH, state)
+        return healthy
+
+
+def choose(state, counts):
+    if state.get("tts_resume_at", 0) > time.time():
+        return None
+    if state.get("in_flight"):
+        return state["in_flight"]
+    now = time.time()
+    ready = [("queue", x) for x in state["queue"]]
+    ready += [("retry_queue", x) for x in state["retry_queue"] if x.get("retry_after", 0) <= now]
+    if not ready:
+        return None
+    prefer = [p for p in ready if counts[p[1]["source"]] < PREFERRED_PER_SOURCE]
+    key, item = max(prefer or ready, key=lambda p: (bool(p[1].get("startup_selected_at") and not p[1].get("attempts")), p[1]["published"]))
+    state[key].remove(item)
+    item["is_retry"] = key == "retry_queue"
+    state["in_flight"] = item
+    save_state(STATE_PATH, state)
+    return item
+
+
+def main(check_only=False):
+    settings = dict(bot.config(), max_queue_size=150, max_files_per_folder=150,
+                    max_story_age_minutes=35, startup_latest_per_source=1)
+    bot.ROOT = ROOT
+    actual = {bot.source_route(s) for s in settings["sources"]}
+    if actual != ALLOWED or len(settings["sources"]) != 5:
+        raise RuntimeError("Unexpected news configuration: refusing to run")
+    if check_only:
+        import check_sources
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            checks = list(pool.map(lambda src: check_sources.probe(src, dict(settings, max_story_age_minutes=float("inf"))), settings["sources"]))
+        for src, (ok, detail) in zip(settings["sources"], checks):
+            LOG.info("%s: %s | %s", src["id"], "OK" if ok else "FAIL", detail)
+        return 0 if all(ok for ok, _ in checks) else 1
+    bot.save_state = save_state
+    if bot.DRY_RUN:
+        raise RuntimeError("Do not use a production state for preview")
+    state = bot.load_state(STATE_PATH)
+    yemot = ScheduledYemot()
+    yemot.preflight()
+    started = time.monotonic()
+    healthy = scan_once(settings, state)
+    counts = Counter()
+    attempted = 0
+    while attempted < MAX_BATCH and time.monotonic() - started < MAX_WORK_SECONDS:
+        item = choose(state, counts)
+        if not item:
+            break
+        counts[item["source"]] += 1
+        attempted += 1
+        if not bot.publish_step(settings, state, STATE_PATH, yemot):
+            break
+        save_state(STATE_PATH, state)
+    LOG.info("SCHEDULED BATCH COMPLETE | attempted=%d | waiting=%d | retry=%d", attempted, len(state["queue"]), len(state["retry_queue"]))
+    return 0 if healthy > 0 else 1
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s", stream=sys.stdout)
+    sys.exit(main("--check-only" in sys.argv))
