@@ -140,6 +140,21 @@ def still_recent(item, now):
     return now - item.get("published", 0) <= LOOKBACK or now - item.get("startup_selected_at", 0) <= bot.DAY
 
 
+def c14_full_article(item):
+    from urllib.parse import urlsplit
+    body = str(item.get("body") or "").strip()
+    normalized = bot.normalize(body)
+    host = (urlsplit(item.get("url", "")).hostname or "").lower()
+    return (
+        host in {"c14.co.il", "www.c14.co.il"}
+        and len(body) >= 250 and len(normalized.split()) >= 40
+        and len([line for line in body.splitlines() if line.strip()]) >= 2
+        and normalized not in {bot.normalize(str(item.get("title") or "")),
+                               bot.normalize(str(item.get("summary") or ""))}
+        and not body.endswith(("...", "…"))
+    )
+
+
 def scan_once(settings, state):
     now = time.time()
     state["sent"] = [row for row in state["sent"] if now - row.get("sent_at", 0) < 7 * bot.DAY]
@@ -159,7 +174,17 @@ def scan_once(settings, state):
         first = source["id"] not in initialized
         opts = dict(settings, max_story_age_minutes=float("inf") if first else 35,
                     startup_latest_per_source=1)
-        return bot.scan_source(source, opts, seen, not first, now)
+        # C14 must be a full article from the publisher site, never a short social post.
+        if source["id"] == "c14":
+            source = dict(source, social_fallback=False)
+        result = bot.scan_source(source, opts, seen, not first, now)
+        if source["id"] == "c14" and not result[3]:
+            sid, items, checked, error, reasons, listing = result
+            valid = [item for item in items if c14_full_article(item)]
+            if len(valid) != len(items):
+                LOG.warning("C14: skipped %d non-full article(s)", len(items) - len(valid))
+            return sid, valid, checked, error, reasons, listing
+        return result
 
     with ThreadPoolExecutor(max_workers=5) as pool:
         futures = [pool.submit(read, source) for source in settings["sources"]]
