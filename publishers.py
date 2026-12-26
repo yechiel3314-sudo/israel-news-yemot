@@ -234,14 +234,30 @@ def rss_stories(source, response):
         published = entry.get("published_parsed") or entry.get("updated_parsed")
         summary = clean(entry.get("summary", ""))
         full = ""
+        origin = ""
         for content in entry.get("content", []):
-            candidate = _body_text(content.get("value", ""), title, summary, identified_body=True)
+            markup = content.get("value", "")
+            candidate = _body_text(markup, title, summary, identified_body=True)
             if len(candidate) > len(full):
                 full = candidate
+                origin = ""
+                parts = urlsplit(response.url)
+                if (source["id"] == "c14" and parts.scheme == "https"
+                        and parts.hostname in ("c14.co.il", "www.c14.co.il")
+                        and parts.path.rstrip("/") == "/feed"
+                        and content.get("type") in ("text/html", "application/xhtml+xml")):
+                    doc = BeautifulSoup(markup, "html.parser")
+                    paragraphs = [plain_text(node) for node in doc.select("p")]
+                    # Do not bypass the normal page checks for questionable feed content.
+                    if (len(paragraphs) >= 2 and not doc.select_one(SPONSORED_NODES)
+                            and not any(STANDALONE_DISCLOSURE.search(line) for line in paragraphs[:8])
+                            and sum(bool(re.match(r"^\d{1,2}:\d{2}\s*(?:[-–—|]|$)", line))
+                                    for line in paragraphs[:20]) < 3):
+                        origin = "c14-official-rss-content"
         if not full and entry.get("description"):
             full = _body_text(entry.get("description", ""), title, summary)
         yield Story(source["id"], url, title, summary,
-                    calendar.timegm(published) if published else None, labels, full)
+                    calendar.timegm(published) if published else None, labels, full, origin)
 
 
 def sitemap_stories(source, response):
@@ -523,6 +539,17 @@ def inspect_article(source, story):
         return None, "sponsored"
     if source["id"] == "c14" and story.origin == "c14-social":
         return (story, "") if story.body else (None, "body-unavailable")
+    if source["id"] == "c14" and story.origin == "c14-official-rss-content":
+        # The publisher includes the entire article in content:encoded.
+        # Prefer it when complete; do not make redundant requests for each page.
+        body = clean(story.body)
+        summary = clean(story.summary)
+        if (story.published is not None and story.labels and len(body) >= 250
+                and len(body.split()) >= 40 and len(body) >= len(summary) + 80
+                and len([line for line in story.body.splitlines() if line.strip()]) >= 2
+                and body != clean(story.title) and body != summary
+                and not body.endswith(("...", "…"))):
+            return story, ""
     urls = [story.url]
     if source["id"] == "n12" and urlsplit(story.url).hostname == "www.mako.co.il":
         urls.append(story.url.replace("https://www.mako.co.il/", "https://mobile.mako.co.il/", 1))
