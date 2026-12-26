@@ -6,6 +6,7 @@ import json
 import re
 import threading
 import unicodedata
+import xml.etree.ElementTree as ET
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
@@ -24,6 +25,7 @@ TIMEOUT = (6, 12)
 ARTICLE_TIMEOUT = (8, 22)
 ARTICLE_SCAN_LIMIT = 6
 SITEMAP_SCAN_LIMIT = 8
+KAN_NEWS_SITEMAP = "https://www.kan.org.il/media/sitemap/news/sitemap.xml"
 C14_SOCIAL_FEED = "https://t.me/s/Channel14_News"
 C14_SOCIAL_POST = re.compile(r"https://(?:www\.)?(?:x|twitter)\.com/C14_news/status/([0-9]+)(?:[/?#].*)?", re.I)
 C14_SOCIAL_PROMO = re.compile(
@@ -159,9 +161,9 @@ def _http_get(url, headers, impersonate="chrome", timeout=TIMEOUT):
 
 def fetch(source, url, accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", *, timeout=TIMEOUT):
     last_exc = None
-    # C14 is a machine-readable RSS publisher: use a transparent HTTP reader.
-    direct_reader = source["id"] == "c14"
-    profiles = IMPERSONATE_PROFILES if source["id"] == "kan11" else ("chrome",)
+    # Read official machine-readable feeds with an honest HTTP client.
+    direct_reader = source["id"] in ("c14", "kan11")
+    profiles = ("chrome",)
     for attempt_idx, profile in enumerate(profiles):
         current_url = url
         try:
@@ -243,6 +245,23 @@ def rss_stories(source, response):
 
 
 def sitemap_stories(source, response):
+    if source["id"] == "kan11":
+        ns = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9",
+              "n": "http://www.google.com/schemas/sitemap-news/0.9"}
+        root = ET.fromstring(response.content)
+        found = {}
+        for entry in root.findall("s:url", ns):
+            url = canonical_url(source, response.url, clean(entry.findtext("s:loc", "", ns)))
+            title = clean(entry.findtext("n:news/n:title", "", ns))
+            published = parse_date(entry.findtext("n:news/n:publication_date", "", ns))
+            if not url or not title or published is None:
+                continue
+            old = found.get(url)
+            story = Story(source["id"], url, title, published=published, origin="kan-news-sitemap")
+            if old is None or published > old.published:
+                found[url] = story
+        yield from sorted(found.values(), key=lambda item: item.published, reverse=True)
+        return
     raw_text = response.content.decode("utf-8", errors="ignore")
     locs = re.findall(r"<loc>(https?://[^<]+)</loc>", raw_text)
     seen = set()
@@ -330,7 +349,13 @@ def c14_social_stories(response):
 def read_listing(source):
     errors = []
     combined = {}
-    for listing in source["listings"]:
+    listings = source["listings"]
+    if source["id"] == "kan11":
+        # Published in the publisher's robots.txt; avoid crawling listings unnecessarily.
+        listings = [{"kind": "sitemap", "url": KAN_NEWS_SITEMAP}] + [
+            entry for entry in listings if entry["url"] != KAN_NEWS_SITEMAP
+        ]
+    for listing in listings:
         try:
             kind = listing["kind"]
             accept = "application/rss+xml, application/xml, text/xml, */*" if kind in ("rss", "sitemap") else "text/html, */*"
@@ -354,7 +379,7 @@ def read_listing(source):
             resp = getattr(exc, "response", None)
             status = getattr(resp, "status_code", None)
             errors.append(f"{urlsplit(listing['url']).hostname}{urlsplit(listing['url']).path}: {status or type(exc).__name__}")
-            if source["id"] == "c14" and status in (403, 429):
+            if source["id"] in ("c14", "kan11") and status in (403, 429):
                 # Do not repeatedly request other endpoints when access is denied or rate-limited.
                 break
     return [], "; ".join(errors), ""
