@@ -310,9 +310,11 @@ def split_text_by_punctuation(text):
                     break
             if cut <= 0:
                 cut = TTS_SEGMENT_CHARS
-            chunks.append(paragraph[:cut].rstrip())
+            part = paragraph[:cut].rstrip()
+            if re.search(r"[א-תa-zA-Z0-9]", part):
+                chunks.append(part)
             paragraph = paragraph[cut:].lstrip()
-        if paragraph:
+        if re.search(r"[א-תa-zA-Z0-9]", paragraph):
             chunks.append(paragraph)
     return chunks
 
