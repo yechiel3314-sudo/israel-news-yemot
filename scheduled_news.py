@@ -243,8 +243,10 @@ def scan_once(settings, state):
     current_revision = revision()
     if old_revision != current_revision:
         state["bootstrap_revision"] = current_revision
-        state["initialized"] = []
-        LOG.info("New code/feed revision; one initial article per source")
+        # Keep existing source checkpoints when only code or speech changes.
+        active_source_ids = {source["id"] for source in settings["sources"]}
+        state["initialized"] = [sid for sid in state["initialized"] if sid in active_source_ids]
+        LOG.info("New code/feed revision; preserving existing source checkpoints")
     known = state["sent"] + pending(state)
     initialized = set(state["initialized"])
 

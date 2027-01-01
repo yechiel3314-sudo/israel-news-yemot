@@ -5,6 +5,8 @@ from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace
 import speech, news_bot as bot, publishers
+import scheduled_news, setup_ffmpeg
+import os
 
 
 def fake_mp3():
@@ -78,5 +80,33 @@ class Reliability(unittest.TestCase):
             s=bot.load_state(path)
             self.assertEqual(bot.publish_step(settings,s,path,yemot,startup_item=row(55,title='חדש')), 'already-processed')
             self.assertEqual(len(calls),1)
+
+
+    def test_audio_revision_preserves_existing_sources(self):
+        state=bot.load_state(Path("/nonexistent/news-regression-state.json"))
+        state.update(initialized=["old","gone"],bootstrap_revision="previous")
+        settings={"sources":[{"id":"old"},{"id":"new"}]}
+        seen={}
+        def scan(source, options, identities, initialized, now):
+            seen[source["id"]]=initialized
+            return source["id"], [], [], "", {}, "rss"
+        with patch.object(scheduled_news,"revision",return_value="audio-only-update"), patch.object(scheduled_news,"save_state"), patch.object(bot,"scan_source",side_effect=scan):
+            self.assertEqual(scheduled_news.scan_once(settings,state),2)
+        self.assertEqual(seen,{"old":True,"new":False})
+        self.assertEqual(state["initialized"],["old"])
+
+    def test_static_ffmpeg_fallback(self):
+        import imageio_ffmpeg
+        self.assertEqual(imageio_ffmpeg.__version__,"0.6.0")
+        bundled=Path(imageio_ffmpeg.get_ffmpeg_exe()).resolve()
+        self.assertTrue(setup_ffmpeg.usable(bundled))
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"github_path"
+            with patch.object(setup_ffmpeg.shutil,"which",return_value=None), patch.dict(os.environ,{"RUNNER_TEMP":tmp,"GITHUB_PATH":str(path)}):
+                setup_ffmpeg.prepare()
+            folder=Path(path.read_text().strip())
+            link=folder/"ffmpeg"
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(link.resolve(),bundled)
 
 if __name__=='__main__':unittest.main()
