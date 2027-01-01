@@ -98,6 +98,7 @@ class Story:
     labels: tuple = ()
     body: str = ""
     origin: str = ""
+    telegram_post_id: str = ""
 
 
 def clean(value):
@@ -329,8 +330,10 @@ def html_stories(source, response):
 def c14_social_stories(response):
     doc = BeautifulSoup(response.content, "html.parser")
     for post in doc.select(".tgme_widget_message[data-post]"):
-        if post["data-post"].partition("/")[0].casefold() != "channel14_news":
+        match = re.fullmatch(r"(channel14_news)/([1-9][0-9]*)", post["data-post"], re.I)
+        if not match:
             continue
+        telegram_post_id = f"{match[1].casefold()}/{match[2]}"
         message = post.select_one(".tgme_widget_message_text")
         timestamp = post.select_one("time[datetime]")
         if message is None or timestamp is None:
@@ -359,7 +362,7 @@ def c14_social_stories(response):
         headline = body.splitlines()[0][:180]
         if reason_to_skip(headline, body, url=url):
             continue
-        yield Story("c14", url, headline, published=published, body=body, origin="c14-social")
+        yield Story("c14", url, headline, published=published, body=body, origin="c14-social", telegram_post_id=telegram_post_id)
 
 
 def read_listing(source):

@@ -249,7 +249,8 @@ def scan_once(settings, state):
     initialized = set(state["initialized"])
 
     def read(source):
-        seen = {row["url"] for row in known if row["source"] == source["id"]}
+        seen = {bot.story_identity(row) for row in known if row["source"] == source["id"]}
+        seen.update(state.get("telegram_published", ()))
         first = source["id"] not in initialized
         opts = dict(settings, max_story_age_minutes=float("inf") if first else 35,
                     startup_latest_per_source=1)
@@ -283,7 +284,7 @@ def scan_once(settings, state):
             healthy += 1
             first = sid not in initialized
             for item in sorted(items, key=lambda row: row["published"], reverse=True):
-                if any(bot.similar(item, other) for other in known):
+                if bot.already_telegram(state, item) or any(bot.similar(item, other) for other in known):
                     if first:
                         initialized.add(sid)
                     continue

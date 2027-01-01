@@ -67,10 +67,38 @@ def normalize(text):
     return " ".join(re.findall(r"[א-תa-z0-9]+", text.casefold()))
 
 
+def telegram_identity(item):
+    raw = item.get("telegram_post_id", "") if isinstance(item, dict) else item.telegram_post_id
+    if isinstance(raw, str) and re.fullmatch(r"[A-Za-z0-9_]+/[1-9][0-9]*", raw):
+        return "telegram:" + raw.casefold()
+    return ""
+
+
+def story_identity(item):
+    return telegram_identity(item) or (item["url"] if isinstance(item, dict) else item.url)
+
+
 def similar(a, b):
-    return a["source"] == b["source"] and (
-        a["url"] == b["url"] or (normalize(a["title"]) and normalize(a["title"]) == normalize(b["title"]))
-    )
+    left, right = telegram_identity(a), telegram_identity(b)
+    if left and right:
+        return left == right
+    if a["source"] != b["source"]:
+        return False
+    # Old historical social rows had only the canonical X status URL.
+    # Exact URL is the only safe migration fallback; never compare title text.
+    return a["url"] == b["url"]
+
+
+def remember_telegram(state, item):
+    key = telegram_identity(item)
+    if key:
+        ledger = state.setdefault("telegram_published", [])
+        if key not in ledger: ledger.append(key)
+
+
+def already_telegram(state, item):
+    key = telegram_identity(item)
+    return bool(key and key in state.get("telegram_published", ()))
 
 
 def is_fresh(story, now, age):
@@ -116,17 +144,17 @@ def scan_listing(source, settings, seen, initialized, now):
     age = settings["max_story_age_minutes"] * 60
     baseline = not initialized and not settings["startup_latest_per_source"]
     if baseline:
-        return source["id"], [], [story.url for story in stories], "", {}, listing
+        return source["id"], [], [story_identity(story) for story in stories], "", {}, listing
     ordered = sorted(stories, key=lambda story: story.published or now, reverse=True)
     to_inspect = []
     for story in ordered:
-        if story.url in seen:
+        if story_identity(story) in seen:
             continue
         why = reason_to_skip(story.title, story.summary, story.labels, story.url)
         if not why and story.published is not None and not is_fresh(story, now, age):
             why = "too-old"
         if why:
-            checked.append(story.url)
+            checked.append(story_identity(story))
             reasons[why] += 1
             continue
         if len(to_inspect) >= ARTICLE_SCAN_LIMIT:
@@ -150,15 +178,15 @@ def scan_listing(source, settings, seen, initialized, now):
         if article is None:
             reasons[why] += 1
             if why in ("unavailable", "body-unavailable"):
-                transient.add(story.url)
+                transient.add(story_identity(story))
             else:
-                checked.append(story.url)
+                checked.append(story_identity(story))
             continue
         if article.published is None:
-            transient.add(story.url)
+            transient.add(story_identity(story))
             reasons["unknown-or-stale-date"] += 1
             continue
-        checked.append(story.url)
+        checked.append(story_identity(story))
         if not is_fresh(article, now, age):
             reasons["unknown-or-stale-date"] += 1
             continue
@@ -167,7 +195,7 @@ def scan_listing(source, settings, seen, initialized, now):
         if selected:
             newest = max(selected, key=lambda item: item["published"])
             # Establish a baseline only once a playable article has been found.
-            checked.extend(story.url for story in stories if story.url not in transient)
+            checked.extend(story_identity(story) for story in stories if story_identity(story) not in transient)
             selected = [newest]
     return source["id"], selected, checked, "", dict(reasons), listing
 
@@ -183,6 +211,7 @@ def load_state(path):
             "in_flight": None,
             "processed_since_retry": 0,
             "queue_resets": 0,
+            "telegram_published": [],
         }
     with path.open(encoding="utf-8") as handle:
         data = json.load(handle)
@@ -195,6 +224,10 @@ def load_state(path):
     data.setdefault("in_flight", None)
     data.setdefault("processed_since_retry", 0)
     data.setdefault("queue_resets", 0)
+    data.setdefault("telegram_published", [])
+    for row in data["sent"]:
+        if row.get("outcome") in ("confirmed", "attempted", "unconfirmed"):
+            remember_telegram(data, row)
     data.pop("round_sent_sources", None)
     return data
 
@@ -288,7 +321,7 @@ def scan(settings, state, scan_number=0, state_path=None):
         active = [state["in_flight"]] if state["in_flight"] else []
         known = state["sent"] + queue + retries + active
         for item in sorted(candidates, key=lambda entry: entry["published"]):
-            if any(similar(item, other) for other in known):
+            if already_telegram(state, item) or any(similar(item, other) for other in known):
                 duplicates += 1
                 continue
             known.append(item)
@@ -593,6 +626,11 @@ def publish_step(settings, state, state_path, yemot, *, startup_item=None):
             if item is None:
                 return False
             save_state(state_path, state)
+        if already_telegram(state, item):
+            if not startup:
+                state["in_flight"] = None
+                save_state(state_path, state)
+            return "already-processed" if startup else True
         waiting = len(state["queue"])
 
     source = next((s for s in settings["sources"] if s["id"] == item["source"]), None)
@@ -644,6 +682,12 @@ def publish_step(settings, state, state_path, yemot, *, startup_item=None):
                     LOG.info("  Uploading [%s] -> %s", name, path)
                     with log_while_waiting("Yemot authentication"):
                         token = yemot.session_token()
+                    # Persist the exact social-message identity before an irreversible upload.
+                    # A transport failure is ambiguous; don't publish the same message twice.
+                    if telegram_identity(item):
+                        with STATE_LOCK:
+                            remember_telegram(state, item)
+                            save_state(state_path, state)
                     if not yemot.upload(file, path, token, settings["max_files_per_folder"]):
                         raise RuntimeError("Yemot did not confirm upload")
                     outcome = "confirmed"
@@ -665,6 +709,12 @@ def publish_step(settings, state, state_path, yemot, *, startup_item=None):
                 with STATUS_LOCK:
                     STATUS.update(tts_resume_at=now + pause, last_429_source=item["source"],
                                   last_429_at=int(now), google_retry_after_seconds=exc.retry_after or None)
+            if already_telegram(state, item):
+                state["sent"].append(dict(item, sent_at=now, outcome="unconfirmed"))
+                if not startup: state["in_flight"] = None
+                save_state(state_path, state)
+                LOG.warning("Telegram upload outcome unconfirmed; identity retained, no repeated upload")
+                return "unconfirmed" if startup else True
             item.update(attempts=attempts, retry_after=now + delay, is_retry=False)
             if startup:
                 pending = state["queue"] + state["retry_queue"]
@@ -754,8 +804,10 @@ def publish_startup_round(settings, state, state_path, yemot):
                     age_minutes = max(0, int((now - item["published"]) / 60))
                     result.update(listing=listing, body_chars=len(item.get("body", "")), article_url=item["url"])
                     LOG.info("Startup round [%s] | article age %sm | %s", name, age_minutes, item["title"][:100])
-                    if any(sent.get("outcome") == "confirmed" and similar(item, sent)
-                           for sent in state["sent"]):
+                    if already_telegram(state, item):
+                        result.update(age_minutes=age_minutes, status="already-processed")
+                    elif any(sent.get("outcome") == "confirmed" and similar(item, sent)
+                             for sent in state["sent"]):
                         result.update(age_minutes=age_minutes, status="already-confirmed")
                     elif state.get("tts_resume_at", 0) > time.time():
                         item.update(attempts=0, startup_selected_at=time.time(), retry_after=state["tts_resume_at"], is_retry=False)
@@ -767,7 +819,7 @@ def publish_startup_round(settings, state, state_path, yemot):
                         result.update(age_minutes=age_minutes, status="retry-pending")
                     else:
                         result.update(age_minutes=age_minutes, status=publish_step(settings, state, state_path, yemot, startup_item=item))
-                    if result["status"] in ("confirmed", "dry-run", "retry-pending", "already-confirmed"):
+                    if result["status"] in ("confirmed", "dry-run", "retry-pending", "already-confirmed", "already-processed", "unconfirmed"):
                         if name not in state["initialized"]:
                             state["initialized"].append(name)
                         state["seen"].update(dict.fromkeys(checked, time.time()))

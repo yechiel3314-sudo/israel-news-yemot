@@ -23,7 +23,7 @@ from gtts.tts import gTTSError
 
 logger = logging.getLogger(__name__)
 SPEECH_SPEED = 1.3529
-LINE_PAUSE_SECONDS = 0.35
+LINE_PAUSE_SECONDS = 0.12
 TTS_SEGMENT_CHARS = 100
 TTS_PUNCTUATION_WINDOW = 20
 PROGRESS_INTERVAL_SECONDS = 10
@@ -309,7 +309,9 @@ def split_text_by_punctuation(text):
                     cut = boundaries[-1]
                     break
             if cut <= 0:
-                cut = TTS_SEGMENT_CHARS
+                # Never pronounce fragments of a single word as separate requests.
+                # The provider's hard limit cannot represent this abnormal token.
+                raise ValueError("Unbroken speech token exceeds provider limit")
             part = paragraph[:cut].rstrip()
             if re.search(r"[א-תa-zA-Z0-9]", part):
                 chunks.append(part)
@@ -461,6 +463,39 @@ def _render_segments(chunks, parallel):
                 future.cancel()
 
 
+def _decode_segment(audio):
+    """Decode each MP3 independently: each response has its own padding/timestamps."""
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-v", "error", "-xerror", "-f", "mp3", "-i", "pipe:0",
+             "-ar", "8000", "-ac", "1", "-f", "s16le", "pipe:1"],
+            input=audio, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=35,
+        )
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+        raise RuntimeError("Speech segment decoding failed") from exc
+    if len(proc.stdout) < 160 or len(proc.stdout) % 2:
+        raise RuntimeError("Speech segment has no complete PCM frames")
+    samples = array("h"); samples.frombytes(proc.stdout)
+    if sys.byteorder != "little": samples.byteswap()
+    return samples
+
+
+def _trim_excess_edge_silence(samples):
+    """Trim only nearly silent edges >180ms, never touch interior pauses/speech."""
+    block = 80  # 10ms; a conservative, very quiet -60dBFS threshold
+    threshold = 32 ** 2
+    first, last = 0, len(samples)
+    while first + block <= last and sum(v*v for v in samples[first:first+block]) <= threshold*block:
+        first += block
+    while last-block >= first and sum(v*v for v in samples[last-block:last]) <= threshold*block:
+        last -= block
+    if first >= last:
+        raise RuntimeError("Speech segment contains only silence")
+    start = max(0, first-320) if first >= 1440 else 0
+    end = min(len(samples), last+480) if len(samples)-last >= 1440 else len(samples)
+    return samples[start:end]
+
+
 def generate_structured_audio(text, output_file, workdir, *, parallel=False, progress=None):
     chunks = []
     paragraph_ends = set()
@@ -470,70 +505,53 @@ def generate_structured_audio(text, output_file, workdir, *, parallel=False, pro
             chunks.extend(parts)
             paragraph_ends.add(len(chunks))
     if not chunks:
-        logger.warning("  -> No readable text (Hebrew/English) found after cleaning. Skipping.")
+        logger.warning("No readable text after cleaning. Skipping.")
         return False
 
-    temp_files = []
-    concat_entries = []
-    silence_file = os.path.join(workdir, "line_silence.mp3")
+    raw_file = os.path.join(workdir, "joined_speech.wav")
+    # Use a temporary final output (never expose a partially rendered recording).
+    final_file = os.path.join(workdir, "verified_speech.wav")
     total = len(chunks)
-
     try:
         with log_while_waiting(f"Google TTS synthesis ({total} segments)"):
-            last_progress = time.monotonic()
-            for number, audio in enumerate(_render_segments(chunks, parallel), start=1):
-                if number == 1 or time.monotonic() - last_progress >= PROGRESS_INTERVAL_SECONDS:
-                    logger.info("Google TTS: received segment %d/%d", number, total)
-                    last_progress = time.monotonic()
-                if progress:
-                    progress(f"speech segment {number}/{total}")
-                seg_file = os.path.join(workdir, f"segment_{number}.mp3")
-                temp_files.append(seg_file)
-                with open(seg_file, "wb") as handle:
-                    handle.write(audio)
-                concat_entries.append(seg_file)
-                if number < total and number in paragraph_ends:
-                    concat_entries.append(silence_file)
-            logger.info("Google TTS: completed %d/%d segments", total, total)
-
-        list_file = os.path.join(workdir, "concat.txt")
-        temp_files.append(list_file)
-        with open(list_file, "w", encoding="utf-8") as f:
-            for entry in concat_entries:
-                abs_path = os.path.abspath(entry).replace("'", "'\\''")
-                f.write(f"file '{abs_path}'\n")
-
-        ffmpeg_command = [
-            "ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", list_file,
-            "-filter:a", ("afade=t=in:st=0:d=0.03,apad=pad_dur=0.15,aresample=8000,aformat=sample_fmts=s16,"
-                         "highpass=f=200:p=2,equalizer=f=265:t=q:w=1:g=-4,aformat=sample_fmts=s16,"
-                         "afftdn=nr=4:nf=-54:tn=0:gs=5,equalizer=f=320:t=q:w=1.4:g=-1.3,"
-                         "aformat=sample_fmts=s16,atrim=start_sample=200,asetpts=PTS-STARTPTS,"
-                         f"apad=pad_len=200,atempo={SPEECH_SPEED},aformat=sample_fmts=s16,"
-                         "highpass=f=240:p=2,lowpass=f=3450:p=2,"
-                         "agate=threshold=0.0025:ratio=1.8:attack=2:release=90:range=0.35"),
-            "-ar", "8000", "-ac", "1", "-vn", "-c:a", "pcm_s16le", output_file,
-        ]
-        if progress:
-            progress("FFmpeg WAV encoding")
+            frames = 0
+            received = 0
+            with wave.open(raw_file, "wb") as joined:
+                joined.setnchannels(1); joined.setsampwidth(2); joined.setframerate(8000)
+                for number, audio in enumerate(_render_segments(chunks, parallel), start=1):
+                    received = number
+                    if number > total:
+                        raise RuntimeError("Unexpected additional TTS segment")
+                    samples = _trim_excess_edge_silence(_decode_segment(audio))
+                    frames += len(samples)
+                    if sys.byteorder != "little": samples.byteswap()
+                    joined.writeframesraw(samples.tobytes())
+                    if number < total and number in paragraph_ends:
+                        joined.writeframesraw(b"\x00\x00" * int(8000*LINE_PAUSE_SECONDS))
+                    if progress: progress(f"speech segment {number}/{total}")
+                    if number == 1 or number == total or number % 10 == 0:
+                        logger.info("Google TTS: received and decoded segment %d/%d", number, total)
+            if received != total or frames <= 0:
+                raise RuntimeError(f"Incomplete speech render ({received}/{total} segments)")
+        # Preserve the established pace; remove the gate, aggressive denoise and
+        # early sample cut that suppress word endings and beginnings.
         with log_while_waiting("FFmpeg WAV encoding"):
-            if len(paragraph_ends) > 1:
-                ensure_silence_file(silence_file, LINE_PAUSE_SECONDS)
+            if progress: progress("FFmpeg WAV encoding")
             try:
-                subprocess.run(
-                    ffmpeg_command, check=True, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE, text=True, timeout=180,
-                )
-            except subprocess.TimeoutExpired:
-                raise RuntimeError("FFmpeg WAV encoding timed out after 180s") from None
-            except subprocess.CalledProcessError as exc:
-                details = (exc.stderr or "").strip()[-400:]
-                raise RuntimeError(f"FFmpeg WAV encoding failed (exit {exc.returncode}): {details}") from None
-            soften_phone_audio(output_file)
-        return os.path.exists(output_file) and os.path.getsize(output_file) > 0
+                subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-y", "-i", raw_file,
+                    "-af", f"highpass=f=100,lowpass=f=3650,atempo={SPEECH_SPEED},apad=pad_dur=0.08",
+                    "-ar", "8000", "-ac", "1", "-c:a", "pcm_s16le", final_file],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+            except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+                raise RuntimeError("Final WAV encoding failed") from exc
+        with wave.open(final_file, "rb") as rendered:
+            if (rendered.getnchannels(), rendered.getsampwidth(), rendered.getframerate()) != (1, 2, 8000):
+                raise RuntimeError("Unexpected final WAV format")
+            # A finished rendering must retain approximately all decoded playback.
+            if rendered.getnframes() < max(1, int(frames / SPEECH_SPEED * 0.9)):
+                raise RuntimeError("Final WAV is too short: refusing partial narration")
+        os.replace(final_file, output_file)
+        return True
     finally:
-        for tf in temp_files:
-            if os.path.exists(tf):
-                try: os.remove(tf)
-                except Exception: pass
-
+        for temporary in (raw_file, final_file):
+            if os.path.exists(temporary): os.remove(temporary)
