@@ -20,6 +20,7 @@ STATE_PATH = STATE_DIR / "state.json"
 ROOT = "3/1"
 ALLOWED = {f"ivr2:{ROOT}/{i}/" for i in range(1, 6)}
 LOOKBACK = 35 * 60
+RECOVERY_SECONDS = 150 * 60
 MAX_BATCH = 15
 PREFERRED_PER_SOURCE = 3
 MAX_WORK_SECONDS = 24 * 60
@@ -237,8 +238,27 @@ def c14_full_article(item):
 def scan_once(settings, state):
     now = time.time()
     state["sent"] = [row for row in state["sent"] if now - row.get("sent_at", 0) < 7 * bot.DAY]
+    deferred = state.setdefault("deferred", [])
+    def remember_deferred(row, reason):
+        item = {k:v for k,v in row.items() if k not in ("body","summary")}
+        deferred.append(dict(item, deferred_at=now, deferred_reason=reason))
+        LOG.warning("Deferred article %s: %s", row.get("source"), reason)
     for key in ("queue", "retry_queue"):
-        state[key] = [row for row in state[key] if still_recent(row, now)]
+        keep = []
+        for row in state[key]:
+            if now - row.get("detected_at", row.get("published",0)) <= RECOVERY_SECONDS or (
+                row.get("startup_selected_at") and now-row["startup_selected_at"] <= bot.DAY):
+                keep.append(row)
+            else:
+                remember_deferred(row, "pending-expired")
+        state[key] = keep
+    gaps = state.setdefault("source_gap_since", {})
+    previous_scan = state.get("last_scan_at", now)
+    if now-previous_scan > LOOKBACK:
+        for sid in state["initialized"]:
+            gaps.setdefault(sid, previous_scan)
+    def age_for_source(sid):
+        return min(RECOVERY_SECONDS/60, 35+max(0, now-gaps[sid])/60) if sid in gaps else 35
     old_revision = state.get("bootstrap_revision")
     current_revision = revision()
     if old_revision != current_revision:
@@ -254,7 +274,7 @@ def scan_once(settings, state):
         seen = {bot.story_identity(row) for row in known if row["source"] == source["id"]}
         seen.update(state.get("telegram_published", ()))
         first = source["id"] not in initialized
-        opts = dict(settings, max_story_age_minutes=float("inf") if first else 35,
+        opts = dict(settings, max_story_age_minutes=float("inf") if first else age_for_source(source["id"]),
                     startup_latest_per_source=1)
         # C14 must be a full article from the publisher site, never a short social post.
         if source["id"] == "c14":
@@ -278,11 +298,17 @@ def scan_once(settings, state):
             try:
                 _, items, _, error, reasons, listing = future.result()
             except Exception as exc:
+                gaps.setdefault(sid, now)
                 LOG.warning("Source %s unavailable: %s", sid, type(exc).__name__)
                 continue
             if error:
+                gaps.setdefault(sid, now)
                 LOG.warning("Source %s unavailable: %s", sid, error)
                 continue
+            if any(reasons.get(r) for r in ("unavailable","body-unavailable","scan-cap")):
+                gaps.setdefault(sid, now)
+            else:
+                gaps.pop(sid, None)
             healthy += 1
             first = sid not in initialized
             for item in sorted(items, key=lambda row: row["published"], reverse=True):
@@ -290,8 +316,7 @@ def scan_once(settings, state):
                     if first:
                         initialized.add(sid)
                     continue
-                if not first and not still_recent(item, now):
-                    continue
+                item["detected_at"] = now
                 item["attempts"] = 0
                 if first:
                     item["startup_selected_at"] = now
@@ -305,14 +330,18 @@ def scan_once(settings, state):
         state["initialized"] = sorted(initialized)
         # Preserve bounded backlog, newest first, while protecting the initial one-per-source round.
         state["queue"].sort(key=lambda row: (bool(row.get("startup_selected_at")), row["published"]), reverse=True)
+        for row in state["queue"][150:]:
+            remember_deferred(row, "queue-cap")
         state["queue"] = state["queue"][:150]
+        state["deferred"] = deferred[-150:]
+        state["last_scan_at"] = now
         LOG.info("Scan complete: sources %d/5 OK | +%d detected | waiting=%d | retry=%d | bootstrap=%d/5",
                  healthy, added, len(state["queue"]), len(state["retry_queue"]), len(initialized))
         save_state(STATE_PATH, state)
         return healthy
 
 
-def choose(state, counts):
+def choose(state, counts, remaining=MAX_BATCH):
     if state.get("tts_resume_at", 0) > time.time():
         return None
     if state.get("in_flight"):
@@ -322,8 +351,19 @@ def choose(state, counts):
     ready += [("retry_queue", x) for x in state["retry_queue"] if x.get("retry_after", 0) <= now]
     if not ready:
         return None
-    prefer = [p for p in ready if counts[p[1]["source"]] < PREFERRED_PER_SOURCE]
-    key, item = max(prefer or ready, key=lambda p: (bool(p[1].get("startup_selected_at") and not p[1].get("attempts")), p[1]["published"]))
+    virtual = counts.copy()
+    selected = []
+    pool = list(ready)
+    while pool and len(selected) < remaining:
+        preferred = [p for p in pool if virtual[p[1]["source"]] < PREFERRED_PER_SOURCE]
+        p = max(preferred or pool, key=lambda p: (bool(p[1].get("startup_selected_at") and not p[1].get("attempts")), p[1]["published"]))
+        selected.append(p)
+        pool.remove(p)
+        virtual[p[1]["source"]] += 1
+    if not selected:
+        return None
+    route = selected[0][1]["source"]
+    key, item = min((p for p in selected if p[1]["source"]==route), key=lambda p:p[1]["published"])
     state[key].remove(item)
     item["is_retry"] = key == "retry_queue"
     state["in_flight"] = item
@@ -356,7 +396,7 @@ def main(check_only=False):
     counts = Counter()
     attempted = 0
     while attempted < MAX_BATCH and time.monotonic() - started < MAX_WORK_SECONDS:
-        item = choose(state, counts)
+        item = choose(state, counts, MAX_BATCH-attempted)
         if not item:
             break
         counts[item["source"]] += 1

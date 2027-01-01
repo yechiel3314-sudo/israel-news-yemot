@@ -419,11 +419,13 @@ def _body_text(markup, title, summary, *, identified_body=False):
         return ""
     doc = BeautifulSoup(markup, "html.parser")
     for node in doc.select(
-        "script, style, figure, figcaption, blockquote, nav, aside, header, footer, h1, h2, h3, "
+        ("script, style, figure, figcaption, nav, aside, header, footer, h1, " + ("" if identified_body else "blockquote, h2, h3, ")) +
         ".read-more, .related-articles, .post-footer, .link-more, .sharedaddy, .jp-relatedposts"
     ):
         node.decompose()
-    paragraphs = [plain_text(node) for node in doc.select("p")]
+    tags = "p,h2,h3,blockquote" if identified_body else "p"
+    paragraphs = [plain_text(node) for node in doc.select(tags)
+                  if not node.find_parent(["p","h2","h3","blockquote"])]
     if not paragraphs:
         paragraphs = [clean(line) for line in doc.get_text(separator="\n").splitlines()]
     title_only = clean(title).rstrip(" .?!:")

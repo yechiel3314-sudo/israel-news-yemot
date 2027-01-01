@@ -415,7 +415,7 @@ def _wait_for_tts_turn():
 @lru_cache(maxsize=96)
 def _fetch_speech_mp3(text):
     global _tts_resume_at, _tts_request_gap, _next_tts_request_at
-    tts = gTTS(text=text, lang="iw", timeout=(10, 60), tokenizer_func=split_text_by_punctuation)
+    tts = gTTS(text=text, lang="iw", timeout=(10, 60), tokenizer_func=lambda s:[s], pre_processor_funcs=[])
     audio = bytearray()
     with closing(tts.stream()) as stream:
         for _ in tts.get_bodies():
