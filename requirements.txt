@@ -7,3 +7,5 @@ Flask>=3.0,<4
 waitress>=3.0,<4
 tzdata>=2024.1
 trafilatura>=1.12,<3
+
+imageio-ffmpeg==0.6.0
